@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   Cable,
@@ -6,17 +6,22 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Play,
+  Radio,
   ShieldAlert,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
+import { SUBSEA_CHOKEPOINTS } from '../data/chokepoints';
 import { EXCHANGE_HUBS, LANDING_STATIONS, STATION_BY_ID } from '../data/stations';
-import type { FiberProfileId } from '../data/types';
+import type { ChokepointId, FiberProfileId } from '../data/types';
 import {
   FIBER_PROFILES,
   OPERATIONAL_FIXED_OVERHEAD_MS,
   OPERATIONAL_OVERHEAD_FACTOR,
   SPEED_OF_LIGHT_VACUUM_KM_S,
+  computeChokepointImpact,
   getNodeDisplayName,
   isBranchingUnitNode,
   type OpticalPathResult,
@@ -29,12 +34,16 @@ interface LatencySimulatorProps {
   avoidFaulted: boolean;
   includePlanned: boolean;
   fiberProfile: FiberProfileId;
+  activeChokepointId: ChokepointId | null;
+  pingElapsedMs: number | null;
   onChangeOrigin: (id: string) => void;
   onChangeDestination: (id: string) => void;
   onSwap: () => void;
   onToggleAvoidFaulted: () => void;
   onToggleIncludePlanned: () => void;
   onChangeFiberProfile: (profile: FiberProfileId) => void;
+  onChangeChokepoint: (id: ChokepointId | null) => void;
+  onTogglePingTrace: () => void;
   result: OpticalPathResult | null;
   failoverBaseline: OpticalPathResult | null;
   onInspectCable: (cableId: string) => void;
@@ -42,6 +51,7 @@ interface LatencySimulatorProps {
   onClose?: () => void;
   mobileMapExpanded?: boolean;
   onToggleMobileMapExpanded?: () => void;
+  prefersReducedMotion: boolean;
   breakpoint: Breakpoint;
 }
 
@@ -59,12 +69,16 @@ export function LatencySimulator({
   avoidFaulted,
   includePlanned,
   fiberProfile,
+  activeChokepointId,
+  pingElapsedMs,
   onChangeOrigin,
   onChangeDestination,
   onSwap,
   onToggleAvoidFaulted,
   onToggleIncludePlanned,
   onChangeFiberProfile,
+  onChangeChokepoint,
+  onTogglePingTrace,
   result,
   failoverBaseline,
   onInspectCable,
@@ -72,14 +86,20 @@ export function LatencySimulator({
   onClose,
   mobileMapExpanded,
   onToggleMobileMapExpanded,
+  prefersReducedMotion,
   breakpoint,
 }: LatencySimulatorProps) {
-  const [copiedBrief, setCopiedBrief] = useState(false);
+  const [copiedMode, setCopiedMode] = useState<'md' | 'json' | null>(null);
 
   const isMobile = breakpoint === 'mobile';
   const isTablet = breakpoint === 'tablet';
 
   const coastalStations = LANDING_STATIONS.filter((s) => !s.isExchangeHub);
+
+  const chokepointReport = useMemo(() => {
+    if (!activeChokepointId) return null;
+    return computeChokepointImpact(activeChokepointId, includePlanned, fiberProfile);
+  }, [activeChokepointId, includePlanned, fiberProfile]);
 
   const vacuumSharePct = result
     ? Math.min(100, (result.vacuumRttMs / result.operationalRttMs) * 100)
@@ -100,31 +120,57 @@ export function LatencySimulator({
       ? result.totalDistanceKm - failoverBaseline.totalDistanceKm
       : 0;
 
-  const handleCopyBrief = () => {
+  const handleCopyExport = (mode: 'md' | 'json') => {
     if (!result) return;
     const orig = STATION_BY_ID.get(result.originId);
     const dest = STATION_BY_ID.get(result.destinationId);
-    const lines = [
-      `MERIDIAN // OPTICAL PATH BRIEF`,
-      `Route: ${orig?.city ?? result.originId} (${orig?.countryCode ?? ''}) -> ${dest?.city ?? result.destinationId} (${dest?.countryCode ?? ''})`,
-      `Fiber Medium: ${result.fiberProfile.name} (n=${result.fiberProfile.refractiveIndex})`,
-      `Physical Distance: ${result.totalDistanceKm.toLocaleString()} km (${Math.round((result.subseaDistanceKm / result.totalDistanceKm) * 100)}% subsea | ${result.tortuosityRatio.toFixed(2)}x geodesic)`,
-      `Vacuum Light Floor: ${result.vacuumRttMs.toFixed(2)} ms RTT`,
-      `Fiber Physics Floor: ${result.fiberRttMs.toFixed(2)} ms RTT`,
-      `Est. Operational RTT: ${result.operationalRttMs.toFixed(2)} ms RTT`,
-      ...(failoverBaseline && failoverDeltaKm !== 0
-        ? [`Failover Delta: +${failoverDeltaMs.toFixed(1)} ms RTT (+${failoverDeltaKm.toLocaleString()} km vs baseline)`]
-        : []),
-      ``,
-      `Hops:`,
-      ...result.hops.map(
-        (h, i) =>
-          `${String(i + 1).padStart(2, '0')}. ${getNodeDisplayName(h.fromStationId)} -> ${getNodeDisplayName(h.toStationId)} | ${h.label} (${h.segmentType}) | ${h.distanceKm.toLocaleString()} km | ${h.fiberRttMs.toFixed(1)} ms`
-      ),
-    ];
-    void navigator.clipboard?.writeText(lines.join('\n')).then(() => {
-      setCopiedBrief(true);
-      window.setTimeout(() => setCopiedBrief(false), 1800);
+
+    const payload =
+      mode === 'json'
+        ? JSON.stringify(
+            {
+              origin: { id: result.originId, city: orig?.city, country: orig?.countryCode },
+              destination: { id: result.destinationId, city: dest?.city, country: dest?.countryCode },
+              fiberProfile: result.fiberProfile,
+              chokepointOutage: activeChokepointId,
+              avoidFaulted,
+              includePlanned,
+              totalDistanceKm: result.totalDistanceKm,
+              greatCircleKm: result.greatCircleKm,
+              tortuosityRatio: Number(result.tortuosityRatio.toFixed(3)),
+              vacuumRttMs: Number(result.vacuumRttMs.toFixed(2)),
+              fiberRttMs: Number(result.fiberRttMs.toFixed(2)),
+              operationalRttMs: Number(result.operationalRttMs.toFixed(2)),
+              hops: result.hops.map((h) => ({
+                from: getNodeDisplayName(h.fromStationId),
+                to: getNodeDisplayName(h.toStationId),
+                system: h.label,
+                segmentType: h.segmentType,
+                distanceKm: h.distanceKm,
+                fiberRttMs: Number(h.fiberRttMs.toFixed(2)),
+              })),
+            },
+            null,
+            2
+          )
+        : [
+            `# MERIDIAN // Optical Path Brief`,
+            `- **Route:** ${orig?.city ?? result.originId} (${orig?.countryCode ?? ''}) → ${dest?.city ?? result.destinationId} (${dest?.countryCode ?? ''})`,
+            `- **Medium:** ${result.fiberProfile.name} (n=${result.fiberProfile.refractiveIndex})`,
+            `- **Distance:** ${result.totalDistanceKm.toLocaleString()} km (${result.tortuosityRatio.toFixed(2)}× geodesic)`,
+            `- **RTT Floor:** Vacuum ${result.vacuumRttMs.toFixed(2)} ms | Fiber ${result.fiberRttMs.toFixed(2)} ms | Operational **${result.operationalRttMs.toFixed(2)} ms**`,
+            ``,
+            `| # | Segment | System | Type | Distance | Fiber RTT |`,
+            `|---|---|---|---|---:|---:|`,
+            ...result.hops.map(
+              (h, i) =>
+                `| ${String(i + 1).padStart(2, '0')} | ${getNodeDisplayName(h.fromStationId)} → ${getNodeDisplayName(h.toStationId)} | ${h.label} | ${h.segmentType} | ${h.distanceKm.toLocaleString()} km | ${h.fiberRttMs.toFixed(1)} ms |`
+            ),
+          ].join('\n');
+
+    void navigator.clipboard?.writeText(payload).then(() => {
+      setCopiedMode(mode);
+      window.setTimeout(() => setCopiedMode(null), 1800);
     });
   };
 
@@ -153,7 +199,7 @@ export function LatencySimulator({
             <button
               type="button"
               onClick={onToggleMobileMapExpanded}
-              className="mono-data text-[10px] px-2.5 min-h-[36px] inline-flex items-center gap-1 border"
+              className="mono-data text-[10px] px-2 min-h-[36px] inline-flex items-center gap-1 border"
               style={{
                 borderColor: 'var(--border-strong)',
                 backgroundColor: 'var(--bg-surface-2)',
@@ -172,23 +218,41 @@ export function LatencySimulator({
               )}
             </button>
           )}
-          {result && (
-            <button
-              type="button"
-              onClick={handleCopyBrief}
-              aria-label="Copy optical route brief to clipboard"
-              className="mono-data text-[10px] px-2 inline-flex items-center gap-1 border"
-              style={{
-                minHeight: isMobile || isTablet ? '36px' : '30px',
-                borderColor: copiedBrief ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
-                backgroundColor: 'var(--bg-surface-2)',
-                color: copiedBrief ? 'var(--accent-signal)' : 'var(--text-secondary)',
-                borderRadius: 'var(--radius-xs)',
-              }}
-            >
-              {copiedBrief ? <Check size={12} /> : <Copy size={12} />}
-              {!isMobile && <span>{copiedBrief ? 'COPIED' : 'BRIEF'}</span>}
-            </button>
+          {result && !isMobile && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleCopyExport('md')}
+                aria-label="Copy route brief as Markdown"
+                className="mono-data text-[10px] px-2 h-[30px] inline-flex items-center gap-1 border"
+                style={{
+                  borderColor:
+                    copiedMode === 'md' ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                  backgroundColor: 'var(--bg-surface-2)',
+                  color: copiedMode === 'md' ? 'var(--accent-signal)' : 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                {copiedMode === 'md' ? <Check size={11} /> : <Copy size={11} />}
+                <span>MD</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopyExport('json')}
+                aria-label="Copy route brief as JSON"
+                className="mono-data text-[10px] px-2 h-[30px] inline-flex items-center gap-1 border"
+                style={{
+                  borderColor:
+                    copiedMode === 'json' ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                  backgroundColor: 'var(--bg-surface-2)',
+                  color: copiedMode === 'json' ? 'var(--accent-signal)' : 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                {copiedMode === 'json' ? <Check size={11} /> : <Copy size={11} />}
+                <span>JSON</span>
+              </button>
+            </>
           )}
           {onClose && (
             <button
@@ -448,6 +512,137 @@ export function LatencySimulator({
               </span>
             </button>
           </div>
+
+          {/* PING TRACE Scaled Photon Race Trigger + Live Stopwatch */}
+          {result && !prefersReducedMotion && (
+            <button
+              type="button"
+              onClick={onTogglePingTrace}
+              className="w-full px-2.5 py-2 border flex items-center justify-between gap-2 transition-colors"
+              style={{
+                minHeight: isMobile || isTablet ? '44px' : '34px',
+                backgroundColor:
+                  pingElapsedMs !== null ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
+                borderColor:
+                  pingElapsedMs !== null ? 'var(--accent-signal-border)' : 'var(--border-strong)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <span className="inline-flex items-center gap-2 mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                {pingElapsedMs !== null ? (
+                  <Square size={11} style={{ color: 'var(--accent-signal)' }} />
+                ) : (
+                  <Play size={11} style={{ color: 'var(--accent-signal)' }} />
+                )}
+                <span>{pingElapsedMs !== null ? 'STOP PING TRACE' : 'PING TRACE (FIBER vs VACUUM)'}</span>
+              </span>
+              <span className="mono-data text-[11px]" style={{ color: 'var(--accent-signal)' }}>
+                {pingElapsedMs !== null
+                  ? `${pingElapsedMs.toFixed(1)} / ${result.operationalRttMs.toFixed(1)} ms`
+                  : '100× SLOW'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* Strategic Chokepoint Outage Stress Test */}
+        <div
+          className="p-3 border flex flex-col gap-2"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            borderColor: activeChokepointId ? 'rgba(239, 68, 68, 0.45)' : 'var(--border-hairline)',
+            borderRadius: 'var(--radius-xs)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="micro-label inline-flex items-center gap-1.5">
+              <Radio size={11} style={{ color: activeChokepointId ? 'var(--status-fault)' : 'var(--text-muted)' }} />
+              CHOKEPOINT STRESS TEST
+            </span>
+            {activeChokepointId && (
+              <button
+                type="button"
+                onClick={() => onChangeChokepoint(null)}
+                className="mono-data text-[10px] px-1.5 py-0.5 border"
+                style={{
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                CLEAR
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1">
+            {SUBSEA_CHOKEPOINTS.map((cp) => {
+              const active = activeChokepointId === cp.id;
+              return (
+                <button
+                  key={cp.id}
+                  type="button"
+                  onClick={() => onChangeChokepoint(active ? null : cp.id)}
+                  aria-pressed={active}
+                  className="mono-data text-[10px] px-2 py-1.5 border text-left truncate"
+                  style={{
+                    minHeight: isMobile || isTablet ? '36px' : '28px',
+                    borderRadius: 'var(--radius-xs)',
+                    borderColor: active ? 'rgba(239, 68, 68, 0.55)' : 'var(--border-hairline)',
+                    backgroundColor: active ? 'rgba(239, 68, 68, 0.12)' : 'var(--bg-surface-1)',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {cp.shortName}
+                </button>
+              );
+            })}
+          </div>
+
+          {chokepointReport && (
+            <div className="pt-2 border-t flex flex-col gap-2" style={{ borderColor: 'var(--border-hairline)' }}>
+              <div className="flex items-center justify-between mono-data text-[11px]">
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  {chokepointReport.affectedCableNames.length} SYSTEMS SEVERED
+                </span>
+                <span style={{ color: 'var(--status-fault)' }}>
+                  -{chokepointReport.severedCapacityTbps.toLocaleString()} Tbps
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {chokepointReport.corridorImpacts.map((cor) => (
+                  <div
+                    key={cor.label}
+                    className="px-2 py-1.5 border flex items-center justify-between gap-1"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-1)',
+                      borderColor: 'var(--border-hairline)',
+                      borderRadius: 'var(--radius-xs)',
+                    }}
+                  >
+                    <span className="mono-data text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                      {cor.label}
+                    </span>
+                    <span
+                      className="mono-data text-[10px]"
+                      style={{
+                        color:
+                          cor.deltaMs === null || cor.deltaMs > 1
+                            ? 'var(--status-fault)'
+                            : 'var(--status-active)',
+                      }}
+                    >
+                      {cor.deltaMs === null
+                        ? 'ISOLATED'
+                        : cor.deltaMs > 0.5
+                          ? `+${cor.deltaMs.toFixed(0)}ms`
+                          : '0ms'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Failover Comparison Delta Banner */}
@@ -479,8 +674,8 @@ export function LatencySimulator({
           </div>
         )}
 
-        {/* Active Fault Warning when routing over a severed segment */}
-        {result && result.containsFaultedSegment && !avoidFaulted && (
+        {/* Active Fault Warning */}
+        {result && result.containsFaultedSegment && !avoidFaulted && !activeChokepointId && (
           <div
             className="px-3 py-2 border flex items-center justify-between gap-2"
             style={{
@@ -514,15 +709,16 @@ export function LatencySimulator({
             style={{
               backgroundColor: 'var(--bg-canvas)',
               borderColor: 'var(--border-hairline)',
-              color: 'var(--text-muted)',
+              color: 'var(--status-fault)',
               borderRadius: 'var(--radius-xs)',
             }}
           >
-            SELECT TWO DISTINCT HUBS TO COMPUTE SUBSEA OPTICAL PATH.
+            {originId === destinationId
+              ? 'SELECT TWO DISTINCT HUBS TO COMPUTE SUBSEA OPTICAL PATH.'
+              : 'CORRIDOR ISOLATED UNDER CURRENT OUTAGE CONSTRAINTS.'}
           </div>
         ) : (
           <>
-            {/* 4-Cell Telemetry Metric Grid */}
             <div className="sim-metric-grid">
               <div className="p-2.5" style={{ backgroundColor: 'var(--bg-surface-1)' }}>
                 <div className="micro-label">OPTICAL PATH</div>

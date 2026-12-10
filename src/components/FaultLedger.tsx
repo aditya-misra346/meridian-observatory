@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpRight, Search } from 'lucide-react';
+import { Anchor, ArrowDown, ArrowUp, ArrowUpRight, Search } from 'lucide-react';
 import { FAULT_EVENTS } from '../data/faults';
 import type { FaultCause, FaultEvent, FaultStatus } from '../data/types';
 import { formatCoordinates } from '../engine/projection';
@@ -42,6 +42,7 @@ export function FaultLedger({
 }: FaultLedgerProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [causeFilter, setCauseFilter] = useState<CauseFilter>('ALL');
+  const [selectedTimelineId, setSelectedTimelineId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   const [sortField, setSortField] = useState<SortField>('dateUtc');
   const [sortAsc, setSortAsc] = useState(false);
@@ -49,13 +50,25 @@ export function FaultLedger({
   const isMobile = breakpoint === 'mobile';
   const isTablet = breakpoint === 'tablet';
 
-  const activeCount = useMemo(
-    () => FAULT_EVENTS.filter((f) => f.status !== 'REPAIRED').length,
+  const activeEvents = useMemo(
+    () => FAULT_EVENTS.filter((f) => f.status !== 'REPAIRED'),
     []
   );
+  const activeCount = activeEvents.length;
   const repairedCount = FAULT_EVENTS.length - activeCount;
 
-  // Segmented cause distribution across indexed incidents
+  // Timeline axis mapping across indexed UTC dates
+  const timelinePoints = useMemo(() => {
+    const times = FAULT_EVENTS.map((f) => Date.parse(f.dateUtc));
+    const minT = Math.min(...times);
+    const maxT = Math.max(...times);
+    const span = Math.max(maxT - minT, 1);
+    return FAULT_EVENTS.map((ev) => ({
+      event: ev,
+      pct: 4 + ((Date.parse(ev.dateUtc) - minT) / span) * 92,
+    }));
+  }, []);
+
   const causeDistribution = useMemo(() => {
     const counts = new Map<FaultCause, number>();
     for (const ev of FAULT_EVENTS) {
@@ -75,6 +88,7 @@ export function FaultLedger({
   const filteredAndSorted = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     const list = FAULT_EVENTS.filter((ev) => {
+      if (selectedTimelineId && ev.id !== selectedTimelineId) return false;
       if (statusFilter === 'ACTIVE' && ev.status === 'REPAIRED') return false;
       if (statusFilter === 'REPAIRED' && ev.status !== 'REPAIRED') return false;
       if (causeFilter !== 'ALL' && ev.cause !== causeFilter) return false;
@@ -94,7 +108,7 @@ export function FaultLedger({
       }
       return sortAsc ? cmp : -cmp;
     });
-  }, [statusFilter, causeFilter, searchText, sortField, sortAsc]);
+  }, [statusFilter, causeFilter, selectedTimelineId, searchText, sortField, sortAsc]);
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -116,7 +130,7 @@ export function FaultLedger({
       className="w-full h-full flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
-      {/* Ledger Header & Multi-Facet Filter Bar */}
+      {/* Ledger Header, Active Fleet Strip, Timeline & Filters */}
       <div
         className="shrink-0 px-4 py-3 border-b flex flex-col gap-3"
         style={{
@@ -131,7 +145,6 @@ export function FaultLedger({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Instant Text Filter */}
             <div
               className="flex items-center gap-2 px-2.5 border"
               style={{
@@ -146,7 +159,10 @@ export function FaultLedger({
               <input
                 type="text"
                 value={searchText}
-                onChange={(e) => setSearchText(e.target.value)}
+                onChange={(e) => {
+                  setSelectedTimelineId(null);
+                  setSearchText(e.target.value);
+                }}
                 placeholder="Filter cable or vessel..."
                 aria-label="Filter faults by cable or vessel name"
                 className="flex-1 bg-transparent border-0 outline-none text-[12px] placeholder:text-[var(--text-muted)]"
@@ -154,7 +170,6 @@ export function FaultLedger({
               />
             </div>
 
-            {/* Status Filter Pills */}
             <div
               className="flex items-center gap-1 p-1 border"
               style={{
@@ -172,12 +187,15 @@ export function FaultLedger({
                   { key: 'REPAIRED', label: `REPAIRED (${repairedCount})` },
                 ] as const
               ).map((tab) => {
-                const active = statusFilter === tab.key;
+                const active = statusFilter === tab.key && !selectedTimelineId;
                 return (
                   <button
                     key={tab.key}
                     type="button"
-                    onClick={() => setStatusFilter(tab.key)}
+                    onClick={() => {
+                      setSelectedTimelineId(null);
+                      setStatusFilter(tab.key);
+                    }}
                     aria-pressed={active}
                     className="mono-data text-[11px] px-2.5 tracking-wider transition-colors"
                     style={{
@@ -198,7 +216,108 @@ export function FaultLedger({
           </div>
         </div>
 
-        {/* Segmented Cause Distribution Bar + Interactive Cause Filter Chips */}
+        {/* Active Cable-Ship Dispatch Strip */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="micro-label inline-flex items-center gap-1.5 mr-1">
+            <Anchor size={11} style={{ color: 'var(--status-fault)' }} />
+            ACTIVE FLEET
+          </span>
+          {activeEvents.map((ev) => (
+            <button
+              key={ev.id}
+              type="button"
+              onClick={() => onLocateFault(ev)}
+              className="inline-flex items-center gap-2 px-2 py-1 border text-left transition-colors hover:border-[var(--accent-signal-border)]"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-hairline)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <span
+                className="inline-block w-1.5 h-1.5 rounded-full"
+                style={{
+                  backgroundColor:
+                    ev.status === 'INVESTIGATING' ? 'var(--status-degraded)' : 'var(--status-fault)',
+                }}
+              />
+              <span className="mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                {ev.vesselName ?? 'DISPATCH'}
+              </span>
+              <span className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                {ev.cableName.split(' ')[0]} · -{ev.depthMeters}m
+              </span>
+              <ArrowUpRight size={11} style={{ color: 'var(--accent-signal)' }} />
+            </button>
+          ))}
+        </div>
+
+        {/* Chronological Incident Timeline Strip (Desktop/Tablet) */}
+        {!isMobile && (
+          <div
+            className="h-[44px] px-3 border flex items-center gap-3"
+            style={{
+              backgroundColor: 'var(--bg-canvas)',
+              borderColor: 'var(--border-hairline)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <span className="micro-label shrink-0">MAY 2026</span>
+            <div className="relative flex-1 h-full flex items-center">
+              <div
+                className="w-full h-px"
+                style={{ backgroundColor: 'var(--border-strong)' }}
+                aria-hidden="true"
+              />
+              {timelinePoints.map(({ event, pct }) => {
+                const isSelected = selectedTimelineId === event.id;
+                const isActive = event.status !== 'REPAIRED';
+                return (
+                  <button
+                    key={event.id}
+                    type="button"
+                    onClick={() =>
+                      setSelectedTimelineId((prev) => (prev === event.id ? null : event.id))
+                    }
+                    title={`${event.dateUtc.slice(0, 10)} · ${event.cableName} (${event.cause})`}
+                    aria-label={`Filter to ${event.cableName} incident on ${event.dateUtc.slice(0, 10)}`}
+                    aria-pressed={isSelected}
+                    className="absolute -translate-x-1/2 w-5 h-5 flex items-center justify-center"
+                    style={{ left: `${pct}%` }}
+                  >
+                    <span
+                      className="block rounded-full transition-transform"
+                      style={{
+                        width: isSelected ? '10px' : '7px',
+                        height: isSelected ? '10px' : '7px',
+                        backgroundColor: isActive ? 'var(--status-fault)' : 'var(--status-active)',
+                        outline: isSelected ? '1px solid var(--text-primary)' : 'none',
+                        outlineOffset: '2px',
+                      }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+            <span className="micro-label shrink-0">DEC 2026</span>
+            {selectedTimelineId && (
+              <button
+                type="button"
+                onClick={() => setSelectedTimelineId(null)}
+                className="mono-data text-[10px] px-1.5 py-0.5 border shrink-0"
+                style={{
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                SHOW ALL
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Segmented Cause Distribution Bar + Cause Filter Chips */}
         <div className="flex flex-col gap-2">
           <div
             className="w-full h-1.5 flex overflow-hidden border"
@@ -223,7 +342,10 @@ export function FaultLedger({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setCauseFilter('ALL')}
+              onClick={() => {
+                setSelectedTimelineId(null);
+                setCauseFilter('ALL');
+              }}
               aria-pressed={causeFilter === 'ALL'}
               className="mono-data text-[10px] px-2 py-1 border"
               style={{
@@ -243,7 +365,10 @@ export function FaultLedger({
                 <button
                   key={seg.cause}
                   type="button"
-                  onClick={() => setCauseFilter(active ? 'ALL' : seg.cause)}
+                  onClick={() => {
+                    setSelectedTimelineId(null);
+                    setCauseFilter(active ? 'ALL' : seg.cause);
+                  }}
                   aria-pressed={active}
                   className="mono-data text-[10px] px-2 py-1 border inline-flex items-center gap-1.5"
                   style={{
@@ -268,7 +393,7 @@ export function FaultLedger({
         </div>
       </div>
 
-      {/* Responsive Table (Desktop/Tablet) or Stacked Precision Ledger Cards (Mobile) */}
+      {/* Responsive Table or Mobile Ledger Cards */}
       <div className="flex-1 overflow-auto meridian-scroll">
         {filteredAndSorted.length === 0 ? (
           <div
