@@ -1,0 +1,67 @@
+:root {
+  color-scheme: dark;
+
+  /* Surface & Canvas Luminance Hierarchy */
+  --bg-canvas: #09090B;        /* Primary viewport & ocean floor (prevents OLED smearing) */
+  --bg-surface-1: #111114;     /* Navigation rails, dossier drawers, table headers */
+  --bg-surface-2: #18181C;     /* Hover rows, active cards, command palette */
+  --bg-surface-3: #202026;     /* Selected inputs, pressed states */
+
+  /* Hairline & Structural Borders */
+  --border-hairline: #222228;  /* 1px solid structural grid lines */
+  --border-strong: #32323C;    /* Interactive control borders */
+
+  /* Typography Ink Hierarchy */
+  --text-primary: #F2F2F5;     /* Primary headings & key telemetry values */
+  --text-secondary: #9494A3;   /* Technical descriptions & table cells */
+  --text-muted: #585866;       /* Coordinates, timestamps, axis ticks */
+
+  /* Signal Accent (<3% Viewport Area) */
+  --accent-signal: #FF5500;    /* Active cable route, focus rings, primary indicators */
+  --accent-signal-dim: rgba(255, 85, 0, 0.14);
+  --accent-signal-border: rgba(255, 85, 0, 0.45);
+
+  /* Operational Telemetry Status (Strictly Dots & Badges) */
+  --status-active: #10B981;    /* Operational / RFS complete */
+  --status-degraded: #EAB308;  /* Shunt fault / partial capacity */
+  --status-fault: #EF4444;     /* Fiber cut / repair ship dispatched */
+  --status-planned: #6366F1;   /* Under construction / marine survey */
+
+  /* Font Stacks */
+  --font-sans: 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Fluid Optical Scale */
+  --text-xs: 11px;
+  --text-sm: clamp(12px, 0.78vw, 13px);
+  --text-base: clamp(13px, 0.85vw, 14px);
+  --text-lg: clamp(16px, 1.1vw, 18px);
+  --text-xl: clamp(20px, 1.6vw, 26px);
+
+  /* 4px / 8px Spatial Grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii (Strictly 0px to 4px) */
+  --radius-none: 0px;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+
+  /* Layout Structural Dimensions */
+  --top-bar-desktop: 44px;
+  --top-bar-tablet: 52px;
+  --rail-width: 56px;
+  --drawer-desktop: 420px;
+  --drawer-tablet: 380px;
+  --dock-mobile: 56px;
+
+  /* Motion Physics */
+  --ease-decel: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-std: 160ms;
+}
