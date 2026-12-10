@@ -6,6 +6,14 @@ export interface BathymetryPoint {
   feature?: string;    // e.g., "Mid-Atlantic Ridge", "Continental Shelf"
 }
 
+export interface CableBranch {
+  id: string;
+  name: string;
+  branchingUnitCoords: [number, number]; // Offshore BU junction [lon, lat]
+  landingStationIds: string[];
+  waypoints: [number, number][]; // Starts at branchingUnitCoords
+}
+
 export interface SubseaCable {
   id: string;
   name: string;
@@ -17,8 +25,9 @@ export interface SubseaCable {
   maxDepthMeters: number;
   owners: string[];
   supplier: string; // e.g., "SubCom", "Alcatel Submarine Networks", "NEC"
-  landingStationIds: string[];
+  landingStationIds: string[]; // Main trunk landing stations
   waypoints: [number, number][]; // [longitude, latitude] realistic maritime path
+  branches?: CableBranch[]; // True offshore branching unit spurs
   bathymetry: BathymetryPoint[];
   notes: string;
 }
@@ -54,6 +63,18 @@ export interface FaultEvent {
   status: FaultStatus;
   vesselName?: string;
   impactSummary: string;
+}
+
+export type FiberProfileId = 'G654E' | 'G652D' | 'HOLLOW_CORE';
+
+export type ProjectionPreset = 'atlantic' | 'pacific';
+
+export interface CanvasLayerVisibility {
+  graticule: boolean;
+  tectonics: boolean;
+  labels: boolean;
+  faultPins: boolean;
+  crosshair: boolean;
 }
 
 export type AppView = 'atlas' | 'simulator' | 'ledger';

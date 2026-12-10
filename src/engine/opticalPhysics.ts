@@ -1,15 +1,55 @@
+import { geoInterpolate } from 'd3-geo';
 import { SUBSEA_CABLES } from '../data/cables';
+import { FAULT_EVENTS } from '../data/faults';
 import { STATION_BY_ID } from '../data/stations';
-import type { CableStatus } from '../data/types';
+import type { CableStatus, FiberProfileId } from '../data/types';
 
-// Exact optical propagation constants
+// Exact physical propagation constants
 export const SPEED_OF_LIGHT_VACUUM_KM_S = 299_792.458;
-export const SILICA_REFRACTIVE_INDEX = 1.468; // ITU-T G.654.E single-mode glass core
+export const SILICA_REFRACTIVE_INDEX = 1.468; // Default ITU-T G.654.E
 export const SPEED_OF_LIGHT_FIBER_KM_S =
-  SPEED_OF_LIGHT_VACUUM_KM_S / SILICA_REFRACTIVE_INDEX; // ~204,218.296 km/s
+  SPEED_OF_LIGHT_VACUUM_KM_S / SILICA_REFRACTIVE_INDEX;
 
 export const OPERATIONAL_OVERHEAD_FACTOR = 1.12;
 export const OPERATIONAL_FIXED_OVERHEAD_MS = 1.8;
+
+export interface FiberProfileSpec {
+  id: FiberProfileId;
+  shortLabel: string;
+  name: string;
+  refractiveIndex: number;
+  speedKmS: number;
+}
+
+export const FIBER_PROFILES: Record<FiberProfileId, FiberProfileSpec> = {
+  G654E: {
+    id: 'G654E',
+    shortLabel: 'G.654.E',
+    name: 'ITU-T G.654.E Ultra-Low-Loss Silica',
+    refractiveIndex: 1.468,
+    speedKmS: SPEED_OF_LIGHT_VACUUM_KM_S / 1.468,
+  },
+  G652D: {
+    id: 'G652D',
+    shortLabel: 'G.652.D',
+    name: 'Standard SMF-28 G.652.D Silica',
+    refractiveIndex: 1.4677,
+    speedKmS: SPEED_OF_LIGHT_VACUUM_KM_S / 1.4677,
+  },
+  HOLLOW_CORE: {
+    id: 'HOLLOW_CORE',
+    shortLabel: 'HCF',
+    name: 'Hollow-Core Fiber (Experimental)',
+    refractiveIndex: 1.0003,
+    speedKmS: SPEED_OF_LIGHT_VACUUM_KM_S / 1.0003,
+  },
+};
+
+export interface OpticalPathOptions {
+  avoidFaulted?: boolean;
+  includePlanned?: boolean;
+  fiberProfile?: FiberProfileId;
+}
 
 export interface OpticalHop {
   fromStationId: string;
@@ -21,14 +61,19 @@ export interface OpticalHop {
   fiberRttMs: number;
   waypoints: [number, number][];
   cableStatus?: CableStatus;
+  isFaultedSegment: boolean;
 }
 
 export interface OpticalPathResult {
   originId: string;
   destinationId: string;
+  fiberProfile: FiberProfileSpec;
   totalDistanceKm: number;
   subseaDistanceKm: number;
   terrestrialDistanceKm: number;
+  greatCircleKm: number;
+  tortuosityRatio: number;
+  greatCircleWaypoints: [number, number][];
   vacuumRttMs: number;
   fiberRttMs: number;
   operationalRttMs: number;
@@ -36,9 +81,12 @@ export interface OpticalPathResult {
   highlightedCableIds: string[];
   transitStationIds: string[];
   routeWaypoints: [number, number][][];
+  containsFaultedSegment: boolean;
 }
 
 interface GraphEdge {
+  id: string;
+  from: string;
   to: string;
   cableId: string | null;
   label: string;
@@ -46,6 +94,7 @@ interface GraphEdge {
   distanceKm: number;
   waypoints: [number, number][];
   cableStatus?: CableStatus;
+  isFaultedSegment: boolean;
 }
 
 const EARTH_RADIUS_KM = 6371.0088;
@@ -64,7 +113,7 @@ export function haversineKm(a: [number, number], b: [number, number]): number {
   return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-function polylineDistanceKm(points: [number, number][]): number {
+export function polylineDistanceKm(points: [number, number][]): number {
   let total = 0;
   for (let i = 0; i < points.length - 1; i++) {
     const a = points[i];
@@ -76,9 +125,6 @@ function polylineDistanceKm(points: [number, number][]): number {
   return total;
 }
 
-/**
- * Find the closest waypoint index on a cable for a given station coordinate.
- */
 function findNearestWaypointIndex(
   waypoints: [number, number][],
   target: [number, number]
@@ -97,10 +143,27 @@ function findNearestWaypointIndex(
   return bestIdx;
 }
 
-/**
- * Realistic terrestrial metro/long-haul fiber interconnects and regional subsea feeders
- * bridging exchange hubs to coastal landing stations.
- */
+function minDistancePointToPolylineKm(
+  pt: [number, number],
+  waypoints: [number, number][]
+): number {
+  let best = Infinity;
+  for (let i = 0; i < waypoints.length; i++) {
+    const wp = waypoints[i];
+    if (wp) {
+      const d = haversineKm(pt, wp);
+      if (d < best) best = d;
+    }
+    const next = waypoints[i + 1];
+    if (wp && next) {
+      const mid: [number, number] = [(wp[0] + next[0]) * 0.5, (wp[1] + next[1]) * 0.5];
+      const dm = haversineKm(pt, mid);
+      if (dm < best) best = dm;
+    }
+  }
+  return best;
+}
+
 const TERRESTRIAL_INTERCONNECTS: Array<{
   a: string;
   b: string;
@@ -136,7 +199,7 @@ const TERRESTRIAL_INTERCONNECTS: Array<{
   { a: 'sao', b: 'for', distanceKm: 2860, label: 'Brazil East Coast Optical Backbone', via: [[-40.5, -14.2]] },
   { a: 'sao', b: 'vap', distanceKm: 3140, label: 'Trans-Andean Optical Corridor', via: [[-58.4, -34.6]] },
 
-  // East & Southeast Asia interconnects (connecting Singapore hub to Pacific trunks)
+  // East & Southeast Asia / Oceania interconnects
   { a: 'tyo', b: 'shm', distanceKm: 365, label: 'Tokaido Terrestrial Ring' },
   {
     a: 'sin',
@@ -189,99 +252,170 @@ const TERRESTRIAL_INTERCONNECTS: Array<{
 ];
 
 let cachedGraph: Map<string, GraphEdge[]> | null = null;
+const BU_NODE_LABELS = new Map<string, string>();
 
-function addUndirectedEdge(
-  graph: Map<string, GraphEdge[]>,
-  from: string,
-  to: string,
-  edge: Omit<GraphEdge, 'to'>
-): void {
-  const fromList = graph.get(from) ?? [];
-  fromList.push({ ...edge, to });
-  graph.set(from, fromList);
+export function getNodeDisplayName(nodeId: string): string {
+  const st = STATION_BY_ID.get(nodeId);
+  if (st) return st.city;
+  return BU_NODE_LABELS.get(nodeId) ?? nodeId;
+}
 
-  const toList = graph.get(to) ?? [];
-  toList.push({
-    ...edge,
-    to: from,
-    waypoints: [...edge.waypoints].reverse(),
-  });
-  graph.set(to, toList);
+export function isBranchingUnitNode(nodeId: string): boolean {
+  return nodeId.startsWith('bu:');
 }
 
 function getOpticalGraph(): Map<string, GraphEdge[]> {
   if (cachedGraph) return cachedGraph;
 
   const graph = new Map<string, GraphEdge[]>();
+  const allUndirectedEdges: Array<{
+    forward: GraphEdge;
+    reverse: GraphEdge;
+  }> = [];
 
-  // 1. Add subsea cable edges along ordered landing stations
+  let edgeSeq = 0;
+
+  const addEdge = (
+    from: string,
+    to: string,
+    spec: Omit<GraphEdge, 'id' | 'from' | 'to' | 'isFaultedSegment'>
+  ) => {
+    edgeSeq += 1;
+    const baseId = `e-${edgeSeq}`;
+    const forward: GraphEdge = {
+      ...spec,
+      id: `${baseId}-f`,
+      from,
+      to,
+      isFaultedSegment: false,
+    };
+    const reverse: GraphEdge = {
+      ...spec,
+      id: `${baseId}-r`,
+      from: to,
+      to: from,
+      waypoints: [...spec.waypoints].reverse(),
+      isFaultedSegment: false,
+    };
+
+    const fromList = graph.get(from) ?? [];
+    fromList.push(forward);
+    graph.set(from, fromList);
+
+    const toList = graph.get(to) ?? [];
+    toList.push(reverse);
+    graph.set(to, toList);
+
+    allUndirectedEdges.push({ forward, reverse });
+  };
+
+  // 1. Add subsea edges from main trunk + true offshore Branching Units (BU)
   for (const cable of SUBSEA_CABLES) {
-    const rawTotal = Math.max(polylineDistanceKm(cable.waypoints), 1);
-    const scaleFactor = cable.lengthKm / rawTotal;
+    const branchTotalRaw = (cable.branches ?? []).reduce(
+      (sum, br) => sum + polylineDistanceKm(br.waypoints),
+      0
+    );
+    const rawTotal = Math.max(polylineDistanceKm(cable.waypoints) + branchTotalRaw, 1);
+    const scaleFactor = Math.min(Math.max(cable.lengthKm / rawTotal, 0.94), 1.28);
 
-    // Resolve each landing station's nearest waypoint index on this cable
-    const stationIndices = cable.landingStationIds
-      .map((stId) => {
-        const st = STATION_BY_ID.get(stId);
-        if (!st) return null;
-        return {
-          stationId: stId,
-          coords: st.coordinates,
-          wpIdx: findNearestWaypointIndex(cable.waypoints, st.coordinates),
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null)
-      .sort((a, b) => a.wpIdx - b.wpIdx);
+    // Main trunk ordered anchors: landing stations + offshore BU attachment points
+    const trunkAnchors: Array<{
+      nodeId: string;
+      coords: [number, number];
+      wpIdx: number;
+    }> = [];
 
-    for (let i = 0; i < stationIndices.length - 1; i++) {
-      const curr = stationIndices[i];
-      const next = stationIndices[i + 1];
-      if (!curr || !next || curr.stationId === next.stationId) continue;
+    for (const stId of cable.landingStationIds) {
+      const st = STATION_BY_ID.get(stId);
+      if (!st) continue;
+      trunkAnchors.push({
+        nodeId: stId,
+        coords: st.coordinates,
+        wpIdx: findNearestWaypointIndex(cable.waypoints, st.coordinates),
+      });
+    }
+
+    for (const br of cable.branches ?? []) {
+      const buId = `bu:${br.id}`;
+      BU_NODE_LABELS.set(buId, `${cable.name} Offshore BU`);
+      trunkAnchors.push({
+        nodeId: buId,
+        coords: br.branchingUnitCoords,
+        wpIdx: findNearestWaypointIndex(cable.waypoints, br.branchingUnitCoords),
+      });
+    }
+
+    trunkAnchors.sort((a, b) => a.wpIdx - b.wpIdx);
+
+    for (let i = 0; i < trunkAnchors.length - 1; i++) {
+      const curr = trunkAnchors[i];
+      const next = trunkAnchors[i + 1];
+      if (!curr || !next || curr.nodeId === next.nodeId) continue;
 
       const slice = cable.waypoints.slice(curr.wpIdx, next.wpIdx + 1);
-      const segmentWaypoints: [number, number][] =
-        slice.length >= 2 ? slice : [curr.coords, next.coords];
+      const anchored: [number, number][] =
+        slice.length >= 2
+          ? [curr.coords, ...slice.slice(1, -1), next.coords]
+          : [curr.coords, next.coords];
 
-      // Ensure exact endpoint anchoring to landing station coordinates
-      const anchored: [number, number][] = [
-        curr.coords,
-        ...segmentWaypoints.slice(1, -1),
-        next.coords,
-      ];
+      const distanceKm = Math.max(
+        25,
+        Math.round(polylineDistanceKm(anchored) * scaleFactor)
+      );
 
-      const rawSegDist = polylineDistanceKm(anchored);
-      const distanceKm = Math.round(rawSegDist * Math.min(Math.max(scaleFactor, 0.92), 1.25));
-
-      addUndirectedEdge(graph, curr.stationId, next.stationId, {
+      addEdge(curr.nodeId, next.nodeId, {
         cableId: cable.id,
         label: cable.name,
         segmentType: 'SUBSEA',
-        distanceKm: Math.max(distanceKm, 25),
+        distanceKm,
         waypoints: anchored,
         cableStatus: cable.status,
       });
     }
 
-    // Add 2Africa eastern Pearl branch (Djibouti -> Salalah -> Mumbai)
-    if (cable.id === '2africa') {
-      const jib = STATION_BY_ID.get('jib');
-      const sll = STATION_BY_ID.get('sll');
-      const bom = STATION_BY_ID.get('bom');
-      if (jib && sll && bom) {
-        addUndirectedEdge(graph, 'jib', 'sll', {
-          cableId: cable.id,
-          label: '2Africa (PEARLS Branch)',
-          segmentType: 'SUBSEA',
-          distanceKm: 1480,
-          waypoints: [jib.coordinates, [48.2, 13.4], sll.coordinates],
-          cableStatus: cable.status,
+    // Branch spurs starting from each offshore BU node
+    for (const br of cable.branches ?? []) {
+      const buId = `bu:${br.id}`;
+      const branchAnchors: Array<{
+        nodeId: string;
+        coords: [number, number];
+        wpIdx: number;
+      }> = [{ nodeId: buId, coords: br.branchingUnitCoords, wpIdx: 0 }];
+
+      for (const stId of br.landingStationIds) {
+        const st = STATION_BY_ID.get(stId);
+        if (!st) continue;
+        branchAnchors.push({
+          nodeId: stId,
+          coords: st.coordinates,
+          wpIdx: findNearestWaypointIndex(br.waypoints, st.coordinates),
         });
-        addUndirectedEdge(graph, 'sll', 'bom', {
+      }
+
+      branchAnchors.sort((a, b) => a.wpIdx - b.wpIdx);
+
+      for (let i = 0; i < branchAnchors.length - 1; i++) {
+        const curr = branchAnchors[i];
+        const next = branchAnchors[i + 1];
+        if (!curr || !next || curr.nodeId === next.nodeId) continue;
+
+        const slice = br.waypoints.slice(curr.wpIdx, next.wpIdx + 1);
+        const anchored: [number, number][] =
+          slice.length >= 2
+            ? [curr.coords, ...slice.slice(1, -1), next.coords]
+            : [curr.coords, next.coords];
+
+        const distanceKm = Math.max(
+          25,
+          Math.round(polylineDistanceKm(anchored) * scaleFactor)
+        );
+
+        addEdge(curr.nodeId, next.nodeId, {
           cableId: cable.id,
-          label: '2Africa (PEARLS Branch)',
+          label: br.name,
           segmentType: 'SUBSEA',
-          distanceKm: 2150,
-          waypoints: [sll.coordinates, [63.5, 17.8], bom.coordinates],
+          distanceKm,
+          waypoints: anchored,
           cableStatus: cable.status,
         });
       }
@@ -294,19 +428,47 @@ function getOpticalGraph(): Map<string, GraphEdge[]> {
     const stB = STATION_BY_ID.get(link.b);
     if (!stA || !stB) continue;
 
-    const waypoints: [number, number][] = [
-      stA.coordinates,
-      ...(link.via ?? []),
-      stB.coordinates,
-    ];
-
-    addUndirectedEdge(graph, link.a, link.b, {
+    addEdge(link.a, link.b, {
       cableId: null,
       label: link.label,
       segmentType: link.segmentType ?? 'TERRESTRIAL',
       distanceKm: link.distanceKm,
-      waypoints,
+      waypoints: [stA.coordinates, ...(link.via ?? []), stB.coordinates],
     });
+  }
+
+  // 3. Isolate active (unrepaired) faults onto the exact physical subsea segment(s)
+  // passing through the fault zone (modeling chokepoint co-routing for anchor drags / slumps).
+  const activeFaults = FAULT_EVENTS.filter((f) => f.status !== 'REPAIRED');
+  for (const fault of activeFaults) {
+    let bestPair: (typeof allUndirectedEdges)[number] | null = null;
+    let bestDist = Infinity;
+
+    for (const pair of allUndirectedEdges) {
+      if (pair.forward.cableId !== fault.cableId) continue;
+      const d = minDistancePointToPolylineKm(fault.coordinates, pair.forward.waypoints);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPair = pair;
+      }
+    }
+
+    if (bestPair) {
+      bestPair.forward.isFaultedSegment = true;
+      bestPair.reverse.isFaultedSegment = true;
+    }
+
+    // Narrow chokepoint anchor drags (e.g. Bab el-Mandeb) impact co-routed operational trunks within 140 km
+    if (fault.cause === 'ANCHOR_DRAG') {
+      for (const pair of allUndirectedEdges) {
+        if (!pair.forward.cableId || pair.forward.cableStatus === 'PLANNED') continue;
+        const d = minDistancePointToPolylineKm(fault.coordinates, pair.forward.waypoints);
+        if (d <= 140) {
+          pair.forward.isFaultedSegment = true;
+          pair.reverse.isFaultedSegment = true;
+        }
+      }
+    }
   }
 
   cachedGraph = graph;
@@ -317,26 +479,54 @@ export function calculateVacuumRttMs(distanceKm: number): number {
   return ((2 * distanceKm) / SPEED_OF_LIGHT_VACUUM_KM_S) * 1000;
 }
 
-export function calculateFiberRttMs(distanceKm: number): number {
-  return ((2 * distanceKm) / SPEED_OF_LIGHT_FIBER_KM_S) * 1000;
+export function calculateFiberRttMs(
+  distanceKm: number,
+  fiberProfile: FiberProfileId = 'G654E'
+): number {
+  const speed = FIBER_PROFILES[fiberProfile].speedKmS;
+  return ((2 * distanceKm) / speed) * 1000;
 }
 
 export function calculateOperationalRttMs(fiberRttMs: number): number {
   return fiberRttMs * OPERATIONAL_OVERHEAD_FACTOR + OPERATIONAL_FIXED_OVERHEAD_MS;
 }
 
+function buildGreatCircleArc(
+  origin: [number, number],
+  destination: [number, number],
+  samples = 36
+): [number, number][] {
+  const interp = geoInterpolate(origin, destination);
+  const pts: [number, number][] = [];
+  for (let i = 0; i <= samples; i++) {
+    pts.push(interp(i / samples));
+  }
+  return pts;
+}
+
 /**
  * Run Dijkstra's shortest-path algorithm by physical kilometer distance.
+ * Supports segment-level fault isolation, pre-RFS toggle, and selectable fiber medium.
  */
 export function computeOpticalPath(
   originId: string,
   destinationId: string,
-  avoidFaulted = false
+  options: OpticalPathOptions | boolean = {}
 ): OpticalPathResult | null {
   if (originId === destinationId) return null;
 
+  const opts: OpticalPathOptions =
+    typeof options === 'boolean' ? { avoidFaulted: options } : options;
+
+  const avoidFaulted = opts.avoidFaulted ?? false;
+  const includePlanned = opts.includePlanned ?? false;
+  const fiberProfileId: FiberProfileId = opts.fiberProfile ?? 'G654E';
+  const fiberSpec = FIBER_PROFILES[fiberProfileId];
+
   const graph = getOpticalGraph();
-  if (!graph.has(originId) || !graph.has(destinationId)) {
+  const originSt = STATION_BY_ID.get(originId);
+  const destSt = STATION_BY_ID.get(destinationId);
+  if (!originSt || !destSt || !graph.has(originId) || !graph.has(destinationId)) {
     return null;
   }
 
@@ -363,7 +553,8 @@ export function computeOpticalPath(
     const neighbors = graph.get(current) ?? [];
     for (const edge of neighbors) {
       if (visited.has(edge.to)) continue;
-      if (avoidFaulted && edge.cableStatus === 'FAULT') continue;
+      if (!includePlanned && edge.cableStatus === 'PLANNED') continue;
+      if (avoidFaulted && edge.isFaultedSegment) continue;
 
       const alt = currentDist + edge.distanceKm;
       const existing = dist.get(edge.to) ?? Infinity;
@@ -379,37 +570,76 @@ export function computeOpticalPath(
   }
 
   // Reconstruct hop chain
-  const hops: OpticalHop[] = [];
+  const rawSteps: Array<{ from: string; to: string; edge: GraphEdge }> = [];
   let cursor = destinationId;
   const transitStationIds: string[] = [destinationId];
 
   while (cursor !== originId) {
     const step = prev.get(cursor);
     if (!step) break;
-    const { from, edge } = step;
-
-    hops.push({
-      fromStationId: from,
-      toStationId: cursor,
-      cableId: edge.cableId,
-      label: edge.label,
-      segmentType: edge.segmentType,
-      distanceKm: edge.distanceKm,
-      fiberRttMs: calculateFiberRttMs(edge.distanceKm),
-      waypoints: edge.waypoints,
-      cableStatus: edge.cableStatus,
-    });
-
-    transitStationIds.push(from);
-    cursor = from;
+    rawSteps.push({ from: step.from, to: cursor, edge: step.edge });
+    if (!isBranchingUnitNode(step.from)) {
+      transitStationIds.push(step.from);
+    }
+    cursor = step.from;
   }
 
-  hops.reverse();
+  rawSteps.reverse();
   transitStationIds.reverse();
+
+  // Merge consecutive subsea legs across virtual offshore BU nodes when on the same cable
+  const hops: OpticalHop[] = [];
+  let i = 0;
+  while (i < rawSteps.length) {
+    const step = rawSteps[i];
+    if (!step) break;
+
+    let fromId = step.from;
+    let toId = step.to;
+    let totalKm = step.edge.distanceKm;
+    let waypoints = [...step.edge.waypoints];
+    let label = step.edge.label;
+    let isFaulted = step.edge.isFaultedSegment;
+    const cableId = step.edge.cableId;
+    const segmentType = step.edge.segmentType;
+    const cableStatus = step.edge.cableStatus;
+
+    while (
+      isBranchingUnitNode(toId) &&
+      i + 1 < rawSteps.length &&
+      rawSteps[i + 1]?.edge.cableId === cableId
+    ) {
+      i += 1;
+      const nextStep = rawSteps[i];
+      if (!nextStep) break;
+      toId = nextStep.to;
+      totalKm += nextStep.edge.distanceKm;
+      waypoints = [...waypoints, ...nextStep.edge.waypoints.slice(1)];
+      if (nextStep.edge.isFaultedSegment) isFaulted = true;
+      if (nextStep.edge.label.includes('Branch') || nextStep.edge.label.includes('Spur')) {
+        label = nextStep.edge.label;
+      }
+    }
+
+    hops.push({
+      fromStationId: fromId,
+      toStationId: toId,
+      cableId,
+      label,
+      segmentType,
+      distanceKm: totalKm,
+      fiberRttMs: calculateFiberRttMs(totalKm, fiberProfileId),
+      waypoints,
+      cableStatus,
+      isFaultedSegment: isFaulted,
+    });
+    i += 1;
+  }
 
   let totalDistanceKm = 0;
   let subseaDistanceKm = 0;
   let terrestrialDistanceKm = 0;
+  let containsFaultedSegment = false;
   const cableIdSet = new Set<string>();
   const routeWaypoints: [number, number][][] = [];
 
@@ -420,22 +650,27 @@ export function computeOpticalPath(
     } else {
       terrestrialDistanceKm += hop.distanceKm;
     }
-    if (hop.cableId) {
-      cableIdSet.add(hop.cableId);
-    }
+    if (hop.cableId) cableIdSet.add(hop.cableId);
+    if (hop.isFaultedSegment) containsFaultedSegment = true;
     routeWaypoints.push(hop.waypoints);
   }
 
+  const greatCircleKm = Math.max(1, Math.round(haversineKm(originSt.coordinates, destSt.coordinates)));
+  const tortuosityRatio = totalDistanceKm / greatCircleKm;
   const vacuumRttMs = calculateVacuumRttMs(totalDistanceKm);
-  const fiberRttMs = calculateFiberRttMs(totalDistanceKm);
+  const fiberRttMs = calculateFiberRttMs(totalDistanceKm, fiberProfileId);
   const operationalRttMs = calculateOperationalRttMs(fiberRttMs);
 
   return {
     originId,
     destinationId,
+    fiberProfile: fiberSpec,
     totalDistanceKm,
     subseaDistanceKm,
     terrestrialDistanceKm,
+    greatCircleKm,
+    tortuosityRatio,
+    greatCircleWaypoints: buildGreatCircleArc(originSt.coordinates, destSt.coordinates),
     vacuumRttMs,
     fiberRttMs,
     operationalRttMs,
@@ -443,5 +678,6 @@ export function computeOpticalPath(
     highlightedCableIds: Array.from(cableIdSet),
     transitStationIds,
     routeWaypoints,
+    containsFaultedSegment,
   };
 }

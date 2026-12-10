@@ -1,6 +1,6 @@
-import type { BathymetryPoint, CableStatus, SubseaCable } from './types';
+import type { BathymetryPoint, CableBranch, CableStatus, SubseaCable } from './types';
 
-export type { BathymetryPoint, CableStatus, SubseaCable };
+export type { BathymetryPoint, CableBranch, CableStatus, SubseaCable };
 
 export const SUBSEA_CABLES: SubseaCable[] = [
   {
@@ -55,7 +55,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
     maxDepthMeters: 5080,
     owners: ['Google'],
     supplier: 'SubCom',
-    landingStationIds: ['nyc', 'bud', 'bio'],
+    landingStationIds: ['nyc', 'bud'],
     waypoints: [
       [-72.939, 40.756],
       [-69.4, 40.1],
@@ -63,14 +63,24 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       [-53.5, 42.6],
       [-43.5, 44.8],
       [-33.0, 46.9],
-      [-23.0, 48.6],
-      [-14.0, 49.7],
-      [-8.5, 50.3],
+      [-23.0, 48.4],
+      [-14.0, 49.2],
+      [-7.4, 49.4],
       [-4.544, 50.827],
-      [-6.1, 49.0],
-      [-5.3, 46.4],
-      [-4.2, 44.5],
-      [-2.982, 43.381],
+    ],
+    branches: [
+      {
+        id: 'grace-hopper-bilbao',
+        name: 'Grace Hopper (Bilbao Spur)',
+        branchingUnitCoords: [-7.4, 49.4],
+        landingStationIds: ['bio'],
+        waypoints: [
+          [-7.4, 49.4],
+          [-6.2, 47.4],
+          [-4.8, 45.2],
+          [-2.982, 43.381],
+        ],
+      },
     ],
     bathymetry: [
       { distanceKm: 0, depthMeters: -14, feature: 'Long Island Shelf' },
@@ -79,13 +89,13 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       { distanceKm: 2800, depthMeters: -4320 },
       { distanceKm: 3650, depthMeters: -2190, feature: 'Mid-Atlantic Ridge' },
       { distanceKm: 4720, depthMeters: -4540, feature: 'West European Basin' },
-      { distanceKm: 5680, depthMeters: -145, feature: 'Celtic Sea Shelf' },
-      { distanceKm: 6250, depthMeters: -26, feature: 'Bude BU Branch' },
+      { distanceKm: 5680, depthMeters: -145, feature: 'Celtic Sea BU Junction' },
+      { distanceKm: 6250, depthMeters: -26, feature: 'Bude / Bilbao Split' },
       { distanceKm: 6820, depthMeters: -3960, feature: 'Biscay Trough' },
       { distanceKm: 7190, depthMeters: -20, feature: 'Bilbao Landfall' },
     ],
     notes:
-      'First transatlantic cable featuring optical switching inside submerged branching units (BU) to dynamically steer spectrum between UK and Spanish landing stations.',
+      'First transatlantic cable featuring optical switching inside submerged branching units (BU) in the Celtic Sea to dynamically steer spectrum between UK and Spanish landing stations.',
   },
   {
     id: 'dunant',
@@ -136,20 +146,32 @@ export const SUBSEA_CABLES: SubseaCable[] = [
     maxDepthMeters: 4920,
     owners: ['Meta', 'Microsoft', 'Amazon', 'Orange', 'Vodafone'],
     supplier: 'Alcatel Submarine Networks',
-    landingStationIds: ['lyn', 'bud', 'lpo'],
+    landingStationIds: ['lyn', 'bud'],
     waypoints: [
       [-70.95, 42.467],
       [-67.2, 41.9],
       [-60.0, 42.4],
       [-50.5, 43.9],
       [-40.0, 45.9],
-      [-29.5, 47.8],
-      [-19.5, 49.2],
-      [-10.5, 50.1],
+      [-29.5, 47.6],
+      [-19.5, 48.7],
+      [-11.5, 49.0],
+      [-8.2, 49.0],
       [-4.544, 50.827],
-      [-5.8, 48.2],
-      [-3.9, 46.1],
-      [-1.187, 44.874],
+    ],
+    branches: [
+      {
+        id: 'amitie-leporge',
+        name: 'Amitié (Le Porge Spur)',
+        branchingUnitCoords: [-8.2, 49.0],
+        landingStationIds: ['lpo'],
+        waypoints: [
+          [-8.2, 49.0],
+          [-5.6, 47.2],
+          [-3.2, 45.8],
+          [-1.187, 44.874],
+        ],
+      },
     ],
     bathymetry: [
       { distanceKm: 0, depthMeters: -16, feature: 'Massachusetts Bay' },
@@ -158,12 +180,12 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       { distanceKm: 2920, depthMeters: -3910 },
       { distanceKm: 3680, depthMeters: -2080, feature: 'Mid-Atlantic Ridge' },
       { distanceKm: 4860, depthMeters: -4490, feature: 'Porcupine Plain' },
-      { distanceKm: 5840, depthMeters: -120, feature: 'Cornish Shelf' },
+      { distanceKm: 5840, depthMeters: -120, feature: 'North Atlantic BU' },
       { distanceKm: 6320, depthMeters: -2880, feature: 'Aquitaine Margin' },
       { distanceKm: 6790, depthMeters: -14, feature: 'Le Porge Landfall' },
     ],
     notes:
-      'Highest-capacity active transatlantic trunk at 400 Tbps design throughput across 16 SDM fiber pairs linking Boston metro data centers directly to UK and southwestern France.',
+      'Highest-capacity active transatlantic trunk at 400 Tbps design throughput across 16 SDM fiber pairs linking Boston metro data centers via an offshore BU to UK and southwestern France.',
   },
   {
     id: '2africa',
@@ -198,8 +220,6 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       'alx',
       'goa',
       'mrs',
-      'sll',
-      'bom',
     ],
     waypoints: [
       [-4.544, 50.827],
@@ -240,6 +260,22 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       [8.946, 44.406],
       [5.37, 43.297],
     ],
+    branches: [
+      {
+        id: '2africa-pearls',
+        name: '2Africa (PEARLS Branch)',
+        branchingUnitCoords: [46.5, 12.2],
+        landingStationIds: ['sll', 'bom'],
+        waypoints: [
+          [46.5, 12.2],
+          [50.4, 14.1],
+          [54.006, 16.942],
+          [60.8, 17.9],
+          [67.5, 18.6],
+          [72.812, 19.131],
+        ],
+      },
+    ],
     bathymetry: [
       { distanceKm: 0, depthMeters: -24, feature: 'Celtic Shelf' },
       { distanceKm: 4200, depthMeters: -4780, feature: 'Canary Basin' },
@@ -253,7 +289,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       { distanceKm: 45000, depthMeters: -28, feature: 'Marseille Landfall' },
     ],
     notes:
-      'World’s longest subsea cable system encircling Africa with 46 planned landings; armored burial increased by 50% vs legacy standards. Currently operating with partial shunt attenuation on West Africa trunk.',
+      'World’s longest subsea cable system encircling Africa with the PEARLS eastern extension to Oman and Mumbai; armored burial increased by 50% vs legacy standards. Partial shunt attenuation active on West Africa trunk.',
   },
   {
     id: 'seamewe-6',
@@ -316,7 +352,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       { distanceKm: 21700, depthMeters: -45, feature: 'Strait of Malacca' },
     ],
     notes:
-      'Primary Euro-Asian express consortium system linking Marseille to Singapore. Active anchor-drag fiber cut reported in Bab el-Mandeb / southern Red Sea corridor; repair vessel dispatched.',
+      'Primary Euro-Asian express consortium system linking Marseille to Singapore. Localized anchor-drag fiber cut active on Bab el-Mandeb (Jeddah–Djibouti) segment; Indian Ocean legs remain operational.',
   },
   {
     id: 'equiano',
@@ -485,7 +521,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
     maxDepthMeters: 5940,
     owners: ['Google', 'Meta'],
     supplier: 'SubCom',
-    landingStationIds: ['lax', 'tpe', 'mnl'],
+    landingStationIds: ['lax', 'tpe'],
     waypoints: [
       [-118.417, 33.919],
       [-129.0, 32.8],
@@ -497,10 +533,21 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       [156.0, 22.8],
       [142.0, 22.4],
       [131.0, 22.6],
-      [124.8, 23.6],
+      [126.5, 22.8],
       [121.823, 24.859],
-      [123.0, 20.5],
-      [121.562, 15.759],
+    ],
+    branches: [
+      {
+        id: 'plcn-baler',
+        name: 'PLCN (Luzon Spur)',
+        branchingUnitCoords: [126.5, 22.8],
+        landingStationIds: ['mnl'],
+        waypoints: [
+          [126.5, 22.8],
+          [124.2, 19.2],
+          [121.562, 15.759],
+        ],
+      },
     ],
     bathymetry: [
       { distanceKm: 0, depthMeters: -22, feature: 'California Borderland' },
@@ -513,7 +560,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       { distanceKm: 12800, depthMeters: -30, feature: 'Baler / Toucheng Landfalls' },
     ],
     notes:
-      'High-capacity direct US–Taiwan/Philippines C+L band cable. Partial spectrum degradation detected near Luzon Strait after deep-sea seismic turbidity event; rerouted on protected pairs.',
+      'High-capacity direct US–Taiwan/Philippines C+L band cable splitting at a Philippine Sea branching unit. Partial spectrum degradation active near Luzon Strait after seismic turbidity event.',
   },
   {
     id: 'jupiter',
@@ -526,7 +573,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
     maxDepthMeters: 6250,
     owners: ['Amazon', 'Meta', 'NTT', 'PCCW Global', 'PLDT', 'SoftBank'],
     supplier: 'SubCom / NEC',
-    landingStationIds: ['lax', 'tyo', 'shm', 'mnl'],
+    landingStationIds: ['lax', 'tyo'],
     waypoints: [
       [-118.417, 33.919],
       [-129.5, 36.2],
@@ -537,11 +584,24 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       [170.0, 38.8],
       [157.0, 37.6],
       [145.5, 36.2],
+      [141.8, 34.4],
       [139.955, 34.976],
-      [136.842, 34.328],
-      [132.5, 29.2],
-      [127.4, 22.8],
-      [121.562, 15.759],
+    ],
+    branches: [
+      {
+        id: 'jupiter-west',
+        name: 'JUPITER (Shima–Luzon Spur)',
+        branchingUnitCoords: [141.8, 34.4],
+        landingStationIds: ['shm', 'mnl'],
+        waypoints: [
+          [141.8, 34.4],
+          [138.6, 33.8],
+          [136.842, 34.328],
+          [132.5, 29.2],
+          [127.4, 22.8],
+          [121.562, 15.759],
+        ],
+      },
     ],
     bathymetry: [
       { distanceKm: 0, depthMeters: -25, feature: 'Hermosa Shelf' },
@@ -554,7 +614,7 @@ export const SUBSEA_CABLES: SubseaCable[] = [
       { distanceKm: 14557, depthMeters: -28, feature: 'Daet / Baler Landfall' },
     ],
     notes:
-      'Open-design trans-Pacific consortium system utilizing WSS ROADM branching units to interconnect Los Angeles, Japan (Maruyama & Shima), and Luzon.',
+      'Open-design trans-Pacific consortium system utilizing WSS ROADM branching units off Honshu to interconnect Los Angeles, Japan (Maruyama & Shima), and Luzon.',
   },
   {
     id: 'blue-raman',
@@ -646,3 +706,31 @@ export const SUBSEA_CABLES: SubseaCable[] = [
 export const CABLE_BY_ID = new Map<string, SubseaCable>(
   SUBSEA_CABLES.map((c) => [c.id, c])
 );
+
+/**
+ * Returns all landing stations connected to a cable across its main trunk and branches.
+ */
+export function getCableAllStationIds(cable: SubseaCable): string[] {
+  const seen = new Set<string>(cable.landingStationIds);
+  if (cable.branches) {
+    for (const br of cable.branches) {
+      for (const stId of br.landingStationIds) {
+        seen.add(stId);
+      }
+    }
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Returns all waypoint paths (main trunk + all branches) for full canvas rendering and framing.
+ */
+export function getCableAllWaypointChains(cable: SubseaCable): [number, number][][] {
+  const chains: [number, number][][] = [cable.waypoints];
+  if (cable.branches) {
+    for (const br of cable.branches) {
+      chains.push(br.waypoints);
+    }
+  }
+  return chains;
+}
