@@ -12,6 +12,10 @@ interface TopTelemetryBarProps {
   breakpoint: Breakpoint;
 }
 
+const LIT_CAPACITY_TBPS = SUBSEA_CABLES.filter((c) => c.status !== 'PLANNED').reduce(
+  (sum, c) => sum + c.designCapacityTbps,
+  0
+);
 const TOTAL_CAPACITY_TBPS = SUBSEA_CABLES.reduce(
   (sum, c) => sum + c.designCapacityTbps,
   0
@@ -59,7 +63,7 @@ export function TopTelemetryBar({
 
   return (
     <header
-      className="w-full shrink-0 flex items-center justify-between px-3 border-b"
+      className="w-full shrink-0 flex items-center justify-between px-3 border-b gap-2"
       style={{
         height: `${heightPx}px`,
         backgroundColor: 'var(--bg-surface-1)',
@@ -67,7 +71,7 @@ export function TopTelemetryBar({
       }}
     >
       {/* Left: Brand Wordmark */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2.5 min-w-0 shrink-0">
         <button
           type="button"
           onClick={() => onViewChange('atlas')}
@@ -86,7 +90,7 @@ export function TopTelemetryBar({
             MERIDIAN
           </span>
           {!isMobile && (
-            <span className="mono-data text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="mono-data text-[11px] whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
               // SUBSEA ATLAS
             </span>
           )}
@@ -96,7 +100,7 @@ export function TopTelemetryBar({
         {isTablet && (
           <nav
             aria-label="Primary views"
-            className="ml-4 flex items-center gap-1"
+            className="ml-3 flex items-center gap-1"
           >
             {(
               [
@@ -126,47 +130,53 @@ export function TopTelemetryBar({
         )}
       </div>
 
-      {/* Center: Desktop Telemetry Readouts */}
+      {/* Center: Desktop Telemetry Readouts (Zero clipping at 1280px laptop width) */}
       {isDesktop && (
         <div
-          className="flex items-center gap-4 h-full"
+          className="flex items-center gap-3.5 h-full min-w-0 overflow-hidden"
           aria-label="Global subsea network telemetry"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
             <span className="micro-label">TIME</span>
             <UtcClock />
           </div>
           <span
-            className="w-px h-4"
+            className="w-px h-4 shrink-0"
             style={{ backgroundColor: 'var(--border-hairline)' }}
             aria-hidden="true"
           />
-          <div className="flex items-center gap-2">
-            <span className="micro-label">CAPACITY</span>
+          <div
+            className="flex items-center gap-1.5 whitespace-nowrap"
+            title={`Lit Operational Capacity: ${LIT_CAPACITY_TBPS.toLocaleString()} Tbps | Total Indexed (incl. Pre-RFS): ${TOTAL_CAPACITY_TBPS.toLocaleString()} Tbps`}
+          >
+            <span className="micro-label">LIT CAP</span>
             <span className="mono-data text-[12px]" style={{ color: 'var(--text-primary)' }}>
-              {TOTAL_CAPACITY_TBPS.toLocaleString()} Tbps
+              {LIT_CAPACITY_TBPS.toLocaleString()}
+              <span style={{ color: 'var(--text-muted)' }}>
+                /{TOTAL_CAPACITY_TBPS.toLocaleString()} Tbps
+              </span>
             </span>
           </div>
           <span
-            className="w-px h-4"
+            className="w-px h-4 shrink-0"
             style={{ backgroundColor: 'var(--border-hairline)' }}
             aria-hidden="true"
           />
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
             <span className="micro-label">SYSTEMS</span>
             <span className="mono-data text-[12px]" style={{ color: 'var(--text-primary)' }}>
               {ACTIVE_CABLE_COUNT}/{TOTAL_CABLE_COUNT} ACTIVE
             </span>
           </div>
           <span
-            className="w-px h-4"
+            className="w-px h-4 shrink-0"
             style={{ backgroundColor: 'var(--border-hairline)' }}
             aria-hidden="true"
           />
           <button
             type="button"
             onClick={() => onViewChange('ledger')}
-            className="flex items-center gap-1.5 px-2 py-1 border transition-colors"
+            className="flex items-center gap-1.5 px-2 py-1 border transition-colors whitespace-nowrap shrink-0"
             style={{
               borderColor: 'rgba(239, 68, 68, 0.35)',
               backgroundColor: 'rgba(239, 68, 68, 0.08)',
@@ -179,14 +189,14 @@ export function TopTelemetryBar({
               style={{ backgroundColor: 'var(--status-fault)' }}
             />
             <span className="mono-data text-[11px]" style={{ color: 'var(--status-fault)' }}>
-              {ACTIVE_FAULT_COUNT} ACTIVE FAULTS
+              {ACTIVE_FAULT_COUNT} FAULTS
             </span>
           </button>
         </div>
       )}
 
       {/* Right: Mobile UTC/Alerts + Global Command Bar Trigger */}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         {isMobile && <UtcClock />}
 
         {(isTablet || isMobile) && (
@@ -215,7 +225,7 @@ export function TopTelemetryBar({
           className={`flex items-center ${isMobile ? 'justify-center' : 'justify-between gap-2.5 px-2.5'} border transition-colors`}
           style={{
             height: isDesktop ? '28px' : '36px',
-            minWidth: isMobile ? '44px' : isTablet ? '148px' : '212px',
+            minWidth: isMobile ? '44px' : isTablet ? '148px' : '196px',
             backgroundColor: 'var(--bg-surface-2)',
             borderColor: 'var(--border-hairline)',
             borderRadius: 'var(--radius-xs)',

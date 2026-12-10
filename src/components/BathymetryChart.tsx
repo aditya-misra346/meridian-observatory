@@ -1,25 +1,38 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import type React from 'react';
 import type { BathymetryPoint } from '../data/types';
 
 interface BathymetryChartProps {
   points: BathymetryPoint[];
   totalLengthKm: number;
   maxDepthMeters: number;
+  onScrubDistanceKm?: (distanceKm: number | null) => void;
 }
 
 const VIEW_W = 380;
-const VIEW_H = 152;
+const VIEW_H = 166;
 const PAD_LEFT = 46;
 const PAD_RIGHT = 12;
 const PAD_TOP = 16;
 const PAD_BOTTOM = 24;
 
+function getDepthZoneLabel(depthMeters: number): string {
+  const abs = Math.abs(depthMeters);
+  if (abs <= 200) return 'SHELF (0–200m)';
+  if (abs <= 3000) return 'BATHYAL (200–3,000m)';
+  if (abs <= 6000) return 'ABYSSAL (3–6,000m)';
+  return 'HADAL (>6,000m)';
+}
+
 export function BathymetryChart({
   points,
   totalLengthKm,
   maxDepthMeters,
+  onScrubDistanceKm,
 }: BathymetryChartProps) {
-  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [scrubKm, setScrubKm] = useState<number | null>(null);
+  const scrubbingRef = useRef(false);
 
   const chart = useMemo(() => {
     const plotW = VIEW_W - PAD_LEFT - PAD_RIGHT;
@@ -54,7 +67,6 @@ export function BathymetryChart({
       depthTicks.push(d);
     }
 
-    // Pick the deepest named feature to annotate statically on the chart
     let deepestFeature: (typeof coords)[number] | null = null;
     for (const c of coords) {
       if (
@@ -75,13 +87,101 @@ export function BathymetryChart({
       plotW,
       plotH,
       bottomY,
+      xOf,
       yOf,
       deepestFeature,
     };
   }, [points, totalLengthKm, maxDepthMeters]);
 
-  const activePoint =
-    activeIdx !== null ? chart.coords[activeIdx] ?? null : chart.deepestFeature;
+  // Continuously interpolate depth & nearest named feature at any scrubbed distance
+  const inspected = useMemo(() => {
+    if (scrubKm === null) {
+      if (!chart.deepestFeature) return null;
+      return {
+        distanceKm: chart.deepestFeature.distanceKm,
+        depthMeters: chart.deepestFeature.depthMeters,
+        x: chart.deepestFeature.x,
+        y: chart.deepestFeature.y,
+        feature: chart.deepestFeature.feature ?? 'Abyssal Basin Floor',
+      };
+    }
+
+    const clamped = Math.min(chart.maxDist, Math.max(0, scrubKm));
+    let depthMeters = points[0]?.depthMeters ?? 0;
+    let nearestFeature: string | undefined;
+    let nearestDist = Infinity;
+
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!p) continue;
+      if (p.feature) {
+        const d = Math.abs(p.distanceKm - clamped);
+        if (d < nearestDist && d <= chart.maxDist * 0.14) {
+          nearestDist = d;
+          nearestFeature = p.feature;
+        }
+      }
+      const next = points[i + 1];
+      if (next && clamped >= p.distanceKm && clamped <= next.distanceKm) {
+        const span = Math.max(next.distanceKm - p.distanceKm, 1);
+        const t = (clamped - p.distanceKm) / span;
+        depthMeters = Math.round(p.depthMeters + (next.depthMeters - p.depthMeters) * t);
+      }
+    }
+
+    return {
+      distanceKm: Math.round(clamped),
+      depthMeters,
+      x: Number(chart.xOf(clamped).toFixed(1)),
+      y: Number(chart.yOf(depthMeters).toFixed(1)),
+      feature: nearestFeature ?? getDepthZoneLabel(depthMeters),
+    };
+  }, [scrubKm, chart, points]);
+
+  const updateScrubFromClientX = useCallback(
+    (clientX: number) => {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0) return;
+
+      const svgX = ((clientX - rect.left) / rect.width) * VIEW_W;
+      const frac = Math.min(1, Math.max(0, (svgX - PAD_LEFT) / chart.plotW));
+      const km = Math.round(frac * chart.maxDist);
+      setScrubKm(km);
+      onScrubDistanceKm?.(km);
+    },
+    [chart.plotW, chart.maxDist, onScrubDistanceKm]
+  );
+
+  const clearScrub = useCallback(() => {
+    scrubbingRef.current = false;
+    setScrubKm(null);
+    onScrubDistanceKm?.(null);
+  }, [onScrubDistanceKm]);
+
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubbingRef.current = true;
+    updateScrubFromClientX(e.clientX);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'mouse' || scrubbingRef.current) {
+      updateScrubFromClientX(e.clientX);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    scrubbingRef.current = false;
+  };
+
+  const bathyalY = Number(chart.yOf(-200).toFixed(1));
+  const abyssalY = Number(chart.yOf(-3000).toFixed(1));
+  const hadalY = Number(chart.yOf(-6000).toFixed(1));
 
   return (
     <div
@@ -92,26 +192,79 @@ export function BathymetryChart({
         borderRadius: 'var(--radius-xs)',
       }}
     >
-      {/* Header & Live Inspection Readout */}
+      {/* Header & Live Scrub Readout */}
       <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="micro-label">SEABED BATHYMETRY PROFILE</span>
-        {activePoint && (
+        <span className="micro-label">SEABED BATHYMETRY · SCRUB TO LOCATE</span>
+        {inspected && (
           <span className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-            {activePoint.distanceKm.toLocaleString()} km ·{' '}
+            {inspected.distanceKm.toLocaleString()} km ·{' '}
             <span style={{ color: 'var(--accent-signal)' }}>
-              {activePoint.depthMeters.toLocaleString()} m
+              {inspected.depthMeters.toLocaleString()} m
             </span>
           </span>
         )}
       </div>
 
       <svg
+        ref={svgRef}
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-        className="w-full h-auto block"
+        className="w-full h-auto block cursor-crosshair select-none"
+        style={{ touchAction: 'pan-y' }}
         role="img"
-        aria-label={`Seabed depth profile across ${totalLengthKm} kilometers, maximum depth ${maxDepthMeters} meters`}
-        onMouseLeave={() => setActiveIdx(null)}
+        aria-label={`Interactive seabed depth profile across ${totalLengthKm} kilometers, maximum depth ${maxDepthMeters} meters`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={clearScrub}
+        onMouseLeave={clearScrub}
       >
+        {/* Subtle Oceanographic Depth-Zone Reference Bands */}
+        <rect
+          x={PAD_LEFT}
+          y={bathyalY}
+          width={chart.plotW}
+          height={Math.max(0, abyssalY - bathyalY)}
+          fill="rgba(255,255,255,0.012)"
+        />
+        <rect
+          x={PAD_LEFT}
+          y={abyssalY}
+          width={chart.plotW}
+          height={Math.max(0, Math.min(hadalY, chart.bottomY) - abyssalY)}
+          fill="rgba(255,255,255,0.022)"
+        />
+        {chart.maxScaleDepth > 6000 && (
+          <rect
+            x={PAD_LEFT}
+            y={hadalY}
+            width={chart.plotW}
+            height={Math.max(0, chart.bottomY - hadalY)}
+            fill="rgba(255,85,0,0.03)"
+          />
+        )}
+
+        {/* Depth Zone Micro-Labels */}
+        <text
+          x={VIEW_W - PAD_RIGHT - 3}
+          y={abyssalY - 4}
+          textAnchor="end"
+          fill="#3E3E4C"
+          fontSize="7.5"
+          fontFamily="JetBrains Mono Variable, JetBrains Mono, monospace"
+        >
+          BATHYAL
+        </text>
+        <text
+          x={VIEW_W - PAD_RIGHT - 3}
+          y={Math.min(hadalY, chart.bottomY) - 4}
+          textAnchor="end"
+          fill="#3E3E4C"
+          fontSize="7.5"
+          fontFamily="JetBrains Mono Variable, JetBrains Mono, monospace"
+        >
+          ABYSSAL
+        </text>
+
         {/* Depth Gridlines */}
         {chart.depthTicks.map((depth) => {
           const y = Number(chart.yOf(-depth).toFixed(1));
@@ -155,43 +308,26 @@ export function BathymetryChart({
         )}
 
         {/* Active Inspection Crosshair */}
-        {activePoint && (
+        {inspected && (
           <g>
             <line
-              x1={activePoint.x}
+              x1={inspected.x}
               y1={PAD_TOP}
-              x2={activePoint.x}
+              x2={inspected.x}
               y2={chart.bottomY}
               stroke="#32323C"
               strokeWidth="1"
               strokeDasharray="2 2"
             />
             <rect
-              x={activePoint.x - 2.5}
-              y={activePoint.y - 2.5}
+              x={inspected.x - 2.5}
+              y={inspected.y - 2.5}
               width="5"
               height="5"
               fill="#FF5500"
             />
           </g>
         )}
-
-        {/* Interactive Point Targets */}
-        {chart.coords.map((pt, idx) => (
-          <circle
-            key={`${pt.distanceKm}-${idx}`}
-            cx={pt.x}
-            cy={pt.y}
-            r="9"
-            fill="transparent"
-            className="cursor-crosshair"
-            onMouseEnter={() => setActiveIdx(idx)}
-            onFocus={() => setActiveIdx(idx)}
-            tabIndex={0}
-            role="button"
-            aria-label={`${pt.distanceKm} km, depth ${pt.depthMeters} m${pt.feature ? `, ${pt.feature}` : ''}`}
-          />
-        ))}
 
         {/* X-Axis Distance Ticks */}
         <text
@@ -226,14 +362,14 @@ export function BathymetryChart({
         </text>
       </svg>
 
-      {/* Geomorphic Feature Caption */}
+      {/* Geomorphic Feature & Zone Caption */}
       <div
         className="mt-1.5 pt-1.5 border-t flex items-center justify-between gap-2"
         style={{ borderColor: 'var(--border-hairline)' }}
       >
-        <span className="micro-label">FEATURE</span>
+        <span className="micro-label">ZONE / FEATURE</span>
         <span className="mono-data text-[11px] truncate" style={{ color: 'var(--text-primary)' }}>
-          {activePoint?.feature ?? 'Abyssal Basin Floor'}
+          {inspected?.feature ?? 'Abyssal Basin Floor'}
         </span>
       </div>
     </div>

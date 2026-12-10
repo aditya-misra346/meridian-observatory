@@ -1,11 +1,24 @@
-import { ArrowLeftRight, Cable, ShieldAlert, X } from 'lucide-react';
-import { EXCHANGE_HUBS, LANDING_STATIONS, STATION_BY_ID } from '../data/stations';
+import { useState } from 'react';
 import {
+  ArrowLeftRight,
+  Cable,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  ShieldAlert,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { EXCHANGE_HUBS, LANDING_STATIONS, STATION_BY_ID } from '../data/stations';
+import type { FiberProfileId } from '../data/types';
+import {
+  FIBER_PROFILES,
   OPERATIONAL_FIXED_OVERHEAD_MS,
   OPERATIONAL_OVERHEAD_FACTOR,
-  SILICA_REFRACTIVE_INDEX,
-  SPEED_OF_LIGHT_FIBER_KM_S,
   SPEED_OF_LIGHT_VACUUM_KM_S,
+  getNodeDisplayName,
+  isBranchingUnitNode,
   type OpticalPathResult,
 } from '../engine/opticalPhysics';
 import type { Breakpoint } from '../hooks/useViewport';
@@ -14,21 +27,28 @@ interface LatencySimulatorProps {
   originId: string;
   destinationId: string;
   avoidFaulted: boolean;
+  includePlanned: boolean;
+  fiberProfile: FiberProfileId;
   onChangeOrigin: (id: string) => void;
   onChangeDestination: (id: string) => void;
   onSwap: () => void;
   onToggleAvoidFaulted: () => void;
+  onToggleIncludePlanned: () => void;
+  onChangeFiberProfile: (profile: FiberProfileId) => void;
   result: OpticalPathResult | null;
+  failoverBaseline: OpticalPathResult | null;
   onInspectCable: (cableId: string) => void;
   onInspectStation: (stationId: string) => void;
   onClose?: () => void;
+  mobileMapExpanded?: boolean;
+  onToggleMobileMapExpanded?: () => void;
   breakpoint: Breakpoint;
 }
 
 const PRESET_CORRIDORS: Array<{ label: string; origin: string; dest: string }> = [
   { label: 'BOM ↔ FRA', origin: 'bom', dest: 'fra' },
   { label: 'TYO ↔ LAX', origin: 'tyo', dest: 'lax' },
-  { label: 'NYC ↔ SIN', origin: 'nyc', dest: 'sin' },
+  { label: 'MRS ↔ SIN', origin: 'mrs', dest: 'sin' },
   { label: 'LON ↔ SYD', origin: 'lon', dest: 'syd' },
   { label: 'LOS ↔ SAO', origin: 'los', dest: 'sao' },
 ];
@@ -37,16 +57,25 @@ export function LatencySimulator({
   originId,
   destinationId,
   avoidFaulted,
+  includePlanned,
+  fiberProfile,
   onChangeOrigin,
   onChangeDestination,
   onSwap,
   onToggleAvoidFaulted,
+  onToggleIncludePlanned,
+  onChangeFiberProfile,
   result,
+  failoverBaseline,
   onInspectCable,
   onInspectStation,
   onClose,
+  mobileMapExpanded,
+  onToggleMobileMapExpanded,
   breakpoint,
 }: LatencySimulatorProps) {
+  const [copiedBrief, setCopiedBrief] = useState(false);
+
   const isMobile = breakpoint === 'mobile';
   const isTablet = breakpoint === 'tablet';
 
@@ -55,19 +84,56 @@ export function LatencySimulator({
   const vacuumSharePct = result
     ? Math.min(100, (result.vacuumRttMs / result.operationalRttMs) * 100)
     : 0;
-  const silicaDeltaPct = result
+  const mediumDeltaPct = result
     ? Math.min(
         100 - vacuumSharePct,
-        ((result.fiberRttMs - result.vacuumRttMs) / result.operationalRttMs) * 100
+        Math.max(0, ((result.fiberRttMs - result.vacuumRttMs) / result.operationalRttMs) * 100)
       )
     : 0;
+
+  const failoverDeltaMs =
+    result && failoverBaseline
+      ? result.operationalRttMs - failoverBaseline.operationalRttMs
+      : 0;
+  const failoverDeltaKm =
+    result && failoverBaseline
+      ? result.totalDistanceKm - failoverBaseline.totalDistanceKm
+      : 0;
+
+  const handleCopyBrief = () => {
+    if (!result) return;
+    const orig = STATION_BY_ID.get(result.originId);
+    const dest = STATION_BY_ID.get(result.destinationId);
+    const lines = [
+      `MERIDIAN // OPTICAL PATH BRIEF`,
+      `Route: ${orig?.city ?? result.originId} (${orig?.countryCode ?? ''}) -> ${dest?.city ?? result.destinationId} (${dest?.countryCode ?? ''})`,
+      `Fiber Medium: ${result.fiberProfile.name} (n=${result.fiberProfile.refractiveIndex})`,
+      `Physical Distance: ${result.totalDistanceKm.toLocaleString()} km (${Math.round((result.subseaDistanceKm / result.totalDistanceKm) * 100)}% subsea | ${result.tortuosityRatio.toFixed(2)}x geodesic)`,
+      `Vacuum Light Floor: ${result.vacuumRttMs.toFixed(2)} ms RTT`,
+      `Fiber Physics Floor: ${result.fiberRttMs.toFixed(2)} ms RTT`,
+      `Est. Operational RTT: ${result.operationalRttMs.toFixed(2)} ms RTT`,
+      ...(failoverBaseline && failoverDeltaKm !== 0
+        ? [`Failover Delta: +${failoverDeltaMs.toFixed(1)} ms RTT (+${failoverDeltaKm.toLocaleString()} km vs baseline)`]
+        : []),
+      ``,
+      `Hops:`,
+      ...result.hops.map(
+        (h, i) =>
+          `${String(i + 1).padStart(2, '0')}. ${getNodeDisplayName(h.fromStationId)} -> ${getNodeDisplayName(h.toStationId)} | ${h.label} (${h.segmentType}) | ${h.distanceKm.toLocaleString()} km | ${h.fiberRttMs.toFixed(1)} ms`
+      ),
+    ];
+    void navigator.clipboard?.writeText(lines.join('\n')).then(() => {
+      setCopiedBrief(true);
+      window.setTimeout(() => setCopiedBrief(false), 1800);
+    });
+  };
 
   return (
     <section
       aria-label="Optical Path & Latency Physics Simulator"
-      className="simulator-container h-full flex flex-col border-r overflow-hidden"
+      className="simulator-container h-full flex flex-col border-r overflow-hidden shrink-0"
       style={{
-        width: isMobile ? '100%' : isTablet ? '380px' : '430px',
+        width: isMobile ? '100%' : isTablet ? '360px' : '430px',
         backgroundColor: 'var(--bg-surface-1)',
         borderColor: 'var(--border-hairline)',
       }}
@@ -77,32 +143,76 @@ export function LatencySimulator({
         className="shrink-0 px-4 py-3 border-b flex items-center justify-between gap-2"
         style={{ borderColor: 'var(--border-hairline)' }}
       >
-        <div>
+        <div className="min-w-0">
           <div className="micro-label">DIJKSTRA SUBSEA PHYSICS ENGINE</div>
-          <h1 className="heading-lg mt-0.5">Optical Path Simulator</h1>
+          <h1 className="heading-lg mt-0.5 truncate">Optical Path Simulator</h1>
         </div>
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Return to full Atlas"
-            className="flex items-center justify-center border"
-            style={{
-              width: isMobile || isTablet ? '44px' : '30px',
-              height: isMobile || isTablet ? '44px' : '30px',
-              borderColor: 'var(--border-hairline)',
-              backgroundColor: 'var(--bg-surface-2)',
-              color: 'var(--text-secondary)',
-              borderRadius: 'var(--radius-xs)',
-            }}
-          >
-            <X size={15} strokeWidth={1.75} />
-          </button>
-        )}
+
+        <div className="flex items-center gap-1 shrink-0">
+          {isMobile && onToggleMobileMapExpanded && (
+            <button
+              type="button"
+              onClick={onToggleMobileMapExpanded}
+              className="mono-data text-[10px] px-2.5 min-h-[36px] inline-flex items-center gap-1 border"
+              style={{
+                borderColor: 'var(--border-strong)',
+                backgroundColor: 'var(--bg-surface-2)',
+                color: 'var(--text-primary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              {mobileMapExpanded ? (
+                <>
+                  <ChevronUp size={12} /> COLLAPSE MAP
+                </>
+              ) : (
+                <>
+                  <ChevronDown size={12} /> EXPAND MAP
+                </>
+              )}
+            </button>
+          )}
+          {result && (
+            <button
+              type="button"
+              onClick={handleCopyBrief}
+              aria-label="Copy optical route brief to clipboard"
+              className="mono-data text-[10px] px-2 inline-flex items-center gap-1 border"
+              style={{
+                minHeight: isMobile || isTablet ? '36px' : '30px',
+                borderColor: copiedBrief ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                backgroundColor: 'var(--bg-surface-2)',
+                color: copiedBrief ? 'var(--accent-signal)' : 'var(--text-secondary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              {copiedBrief ? <Check size={12} /> : <Copy size={12} />}
+              {!isMobile && <span>{copiedBrief ? 'COPIED' : 'BRIEF'}</span>}
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Return to full Atlas"
+              className="flex items-center justify-center border"
+              style={{
+                width: isMobile || isTablet ? '44px' : '30px',
+                height: isMobile || isTablet ? '44px' : '30px',
+                borderColor: 'var(--border-hairline)',
+                backgroundColor: 'var(--bg-surface-2)',
+                color: 'var(--text-secondary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <X size={15} strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto meridian-scroll p-4 flex flex-col gap-4">
+      <div className="flex-1 overflow-y-auto meridian-scroll p-4 flex flex-col gap-3.5">
         {/* Hub Selection Controls */}
         <div
           className="p-3 border flex flex-col gap-2.5"
@@ -194,7 +304,7 @@ export function LatencySimulator({
           </div>
 
           {/* Preset Corridors */}
-          <div className="flex flex-wrap gap-1 pt-1">
+          <div className="flex flex-wrap gap-1 pt-0.5">
             {PRESET_CORRIDORS.map((preset) => {
               const active =
                 (originId === preset.origin && destinationId === preset.dest) ||
@@ -226,44 +336,176 @@ export function LatencySimulator({
             })}
           </div>
 
-          {/* Fault-Avoidance Toggle */}
-          <button
-            type="button"
-            onClick={onToggleAvoidFaulted}
-            aria-pressed={avoidFaulted}
-            className="mt-0.5 flex items-center justify-between px-2.5 py-2 border text-left"
+          {/* Fiber Medium Selector */}
+          <div>
+            <div className="micro-label mb-1">FIBER MEDIUM (REFRACTIVE INDEX)</div>
+            <div className="grid grid-cols-3 gap-1" role="group" aria-label="Fiber refractive profile">
+              {(['G654E', 'G652D', 'HOLLOW_CORE'] as const).map((pid) => {
+                const spec = FIBER_PROFILES[pid];
+                const active = fiberProfile === pid;
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    onClick={() => onChangeFiberProfile(pid)}
+                    aria-pressed={active}
+                    className="mono-data text-[10px] px-1.5 py-1.5 border text-center"
+                    style={{
+                      minHeight: isMobile || isTablet ? '38px' : '30px',
+                      borderRadius: 'var(--radius-xs)',
+                      borderColor: active
+                        ? 'var(--accent-signal-border)'
+                        : 'var(--border-hairline)',
+                      backgroundColor: active
+                        ? 'var(--accent-signal-dim)'
+                        : 'var(--bg-surface-1)',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    <div>{spec.shortLabel}</div>
+                    <div className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                      n={spec.refractiveIndex}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Routing Constraint Toggles */}
+          <div className="grid grid-cols-1 gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleAvoidFaulted}
+              aria-pressed={avoidFaulted}
+              className="flex items-center justify-between px-2.5 py-1.5 border text-left"
+              style={{
+                minHeight: isMobile || isTablet ? '44px' : '32px',
+                backgroundColor: avoidFaulted
+                  ? 'rgba(239, 68, 68, 0.1)'
+                  : 'var(--bg-surface-1)',
+                borderColor: avoidFaulted
+                  ? 'rgba(239, 68, 68, 0.45)'
+                  : 'var(--border-hairline)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <span className="flex items-center gap-2 text-[12px]" style={{ color: 'var(--text-primary)' }}>
+                <ShieldAlert
+                  size={13}
+                  style={{ color: avoidFaulted ? 'var(--status-fault)' : 'var(--text-muted)' }}
+                />
+                Route Around Active Faults
+              </span>
+              <span
+                className="mono-data text-[10px] px-1.5 py-0.5 border"
+                style={{
+                  borderRadius: 'var(--radius-xs)',
+                  borderColor: avoidFaulted
+                    ? 'rgba(239, 68, 68, 0.45)'
+                    : 'var(--border-strong)',
+                  color: avoidFaulted ? 'var(--status-fault)' : 'var(--text-muted)',
+                }}
+              >
+                {avoidFaulted ? 'ACTIVE' : 'OFF'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleIncludePlanned}
+              aria-pressed={includePlanned}
+              className="flex items-center justify-between px-2.5 py-1.5 border text-left"
+              style={{
+                minHeight: isMobile || isTablet ? '44px' : '32px',
+                backgroundColor: includePlanned
+                  ? 'rgba(99, 102, 241, 0.12)'
+                  : 'var(--bg-surface-1)',
+                borderColor: includePlanned
+                  ? 'rgba(99, 102, 241, 0.45)'
+                  : 'var(--border-hairline)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <span className="flex items-center gap-2 text-[12px]" style={{ color: 'var(--text-primary)' }}>
+                <Sparkles
+                  size={13}
+                  style={{ color: includePlanned ? 'var(--status-planned)' : 'var(--text-muted)' }}
+                />
+                Include Planned (Pre-RFS) Systems
+              </span>
+              <span
+                className="mono-data text-[10px] px-1.5 py-0.5 border"
+                style={{
+                  borderRadius: 'var(--radius-xs)',
+                  borderColor: includePlanned
+                    ? 'rgba(99, 102, 241, 0.45)'
+                    : 'var(--border-strong)',
+                  color: includePlanned ? 'var(--status-planned)' : 'var(--text-muted)',
+                }}
+              >
+                {includePlanned ? 'ON' : 'LIT ONLY'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Failover Comparison Delta Banner */}
+        {result && failoverBaseline && failoverDeltaKm !== 0 && (
+          <div
+            className="px-3 py-2 border flex items-center justify-between gap-2"
             style={{
-              minHeight: isMobile || isTablet ? '44px' : '32px',
-              backgroundColor: avoidFaulted
-                ? 'rgba(239, 68, 68, 0.1)'
-                : 'var(--bg-surface-1)',
-              borderColor: avoidFaulted
-                ? 'rgba(239, 68, 68, 0.45)'
-                : 'var(--border-hairline)',
+              backgroundColor: 'rgba(239, 68, 68, 0.08)',
+              borderColor: 'rgba(239, 68, 68, 0.45)',
               borderRadius: 'var(--radius-xs)',
             }}
           >
-            <span className="flex items-center gap-2 text-[12px]" style={{ color: 'var(--text-primary)' }}>
-              <ShieldAlert
-                size={13}
-                style={{ color: avoidFaulted ? 'var(--status-fault)' : 'var(--text-muted)' }}
-              />
-              Route Around Active Faults
+            <div>
+              <div className="micro-label" style={{ color: 'var(--status-fault)' }}>
+                FAILOVER REROUTE PENALTY
+              </div>
+              <div className="mono-data text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                Dashed red baseline bypassed on Atlas
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div className="mono-data text-[13px] font-medium" style={{ color: 'var(--status-fault)' }}>
+                +{failoverDeltaMs.toFixed(1)} ms
+              </div>
+              <div className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                +{failoverDeltaKm.toLocaleString()} km
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Fault Warning when routing over a severed segment */}
+        {result && result.containsFaultedSegment && !avoidFaulted && (
+          <div
+            className="px-3 py-2 border flex items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'rgba(234, 179, 8, 0.08)',
+              borderColor: 'rgba(234, 179, 8, 0.4)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <span className="mono-data text-[11px]" style={{ color: 'var(--status-degraded)' }}>
+              ROUTE TRAVERSES ACTIVE FAULT CORRIDOR
             </span>
-            <span
-              className="mono-data text-[10px] px-1.5 py-0.5 border"
+            <button
+              type="button"
+              onClick={onToggleAvoidFaulted}
+              className="mono-data text-[10px] px-2 py-1 border shrink-0"
               style={{
+                borderColor: 'rgba(234, 179, 8, 0.5)',
+                color: 'var(--text-primary)',
                 borderRadius: 'var(--radius-xs)',
-                borderColor: avoidFaulted
-                  ? 'rgba(239, 68, 68, 0.45)'
-                  : 'var(--border-strong)',
-                color: avoidFaulted ? 'var(--status-fault)' : 'var(--text-muted)',
               }}
             >
-              {avoidFaulted ? 'ENABLED' : 'OFF'}
-            </span>
-          </button>
-        </div>
+              FAILOVER
+            </button>
+          </div>
+        )}
 
         {/* Physics Telemetry Results */}
         {!result ? (
@@ -280,7 +522,7 @@ export function LatencySimulator({
           </div>
         ) : (
           <>
-            {/* 4-Cell Telemetry Metric Grid (Container-Query Responsive) */}
+            {/* 4-Cell Telemetry Metric Grid */}
             <div className="sim-metric-grid">
               <div className="p-2.5" style={{ backgroundColor: 'var(--bg-surface-1)' }}>
                 <div className="micro-label">OPTICAL PATH</div>
@@ -289,7 +531,7 @@ export function LatencySimulator({
                   <span className="text-[11px] text-[var(--text-secondary)]">km</span>
                 </div>
                 <div className="mono-data text-[10px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                  {Math.round((result.subseaDistanceKm / result.totalDistanceKm) * 100)}% SUBSEA
+                  {result.tortuosityRatio.toFixed(2)}× GEODESIC ({result.greatCircleKm.toLocaleString()} km)
                 </div>
               </div>
 
@@ -305,13 +547,13 @@ export function LatencySimulator({
               </div>
 
               <div className="p-2.5" style={{ backgroundColor: 'var(--bg-surface-1)' }}>
-                <div className="micro-label">SILICA FIBER FLOOR</div>
+                <div className="micro-label">{result.fiberProfile.shortLabel} FLOOR</div>
                 <div className="mt-1 mono-data text-[16px] font-medium" style={{ color: 'var(--text-primary)' }}>
                   {result.fiberRttMs.toFixed(2)}{' '}
                   <span className="text-[11px] text-[var(--text-secondary)]">ms</span>
                 </div>
                 <div className="mono-data text-[10px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                  n={SILICA_REFRACTIVE_INDEX} · {Math.round(SPEED_OF_LIGHT_FIBER_KM_S).toLocaleString()} km/s
+                  n={result.fiberProfile.refractiveIndex} · {Math.round(result.fiberProfile.speedKmS).toLocaleString()} km/s
                 </div>
               </div>
 
@@ -339,7 +581,8 @@ export function LatencySimulator({
               <div className="flex items-center justify-between mb-2">
                 <span className="micro-label">RTT PROPAGATION BUDGET</span>
                 <span className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                  {(result.operationalRttMs / 2).toFixed(2)} ms ONE-WAY
+                  {(result.operationalRttMs / 2).toFixed(2)} ms ONE-WAY ·{' '}
+                  {Math.round((result.subseaDistanceKm / result.totalDistanceKm) * 100)}% SUBSEA
                 </span>
               </div>
               <div
@@ -349,24 +592,13 @@ export function LatencySimulator({
                   borderColor: 'var(--border-hairline)',
                 }}
               >
-                <div
-                  style={{ width: `${vacuumSharePct}%`, backgroundColor: '#585866' }}
-                  title={`Vacuum light limit: ${result.vacuumRttMs.toFixed(2)} ms`}
-                />
-                <div
-                  style={{ width: `${silicaDeltaPct}%`, backgroundColor: '#9494A3' }}
-                  title={`Silica glass refractive index penalty: +${(
-                    result.fiberRttMs - result.vacuumRttMs
-                  ).toFixed(2)} ms`}
-                />
+                <div style={{ width: `${vacuumSharePct}%`, backgroundColor: '#585866' }} />
+                <div style={{ width: `${mediumDeltaPct}%`, backgroundColor: '#9494A3' }} />
                 <div
                   style={{
-                    width: `${Math.max(0, 100 - vacuumSharePct - silicaDeltaPct)}%`,
+                    width: `${Math.max(0, 100 - vacuumSharePct - mediumDeltaPct)}%`,
                     backgroundColor: '#FF5500',
                   }}
-                  title={`Repeater / dispersion / metro overhead: +${(
-                    result.operationalRttMs - result.fiberRttMs
-                  ).toFixed(2)} ms`}
                 />
               </div>
               <div className="mt-2 flex flex-wrap items-center gap-3 mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
@@ -376,7 +608,7 @@ export function LatencySimulator({
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="inline-block w-2 h-2" style={{ backgroundColor: '#9494A3' }} />
-                  SILICA n=1.468 (+{(result.fiberRttMs - result.vacuumRttMs).toFixed(1)}ms)
+                  MEDIUM (+{(result.fiberRttMs - result.vacuumRttMs).toFixed(1)}ms)
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="inline-block w-2 h-2" style={{ backgroundColor: '#FF5500' }} />
@@ -404,8 +636,11 @@ export function LatencySimulator({
                 }}
               >
                 {result.hops.map((hop, idx) => {
-                  const fromSt = STATION_BY_ID.get(hop.fromStationId);
-                  const toSt = STATION_BY_ID.get(hop.toStationId);
+                  const fromName = getNodeDisplayName(hop.fromStationId);
+                  const toName = getNodeDisplayName(hop.toStationId);
+                  const fromIsBu = isBranchingUnitNode(hop.fromStationId);
+                  const toIsBu = isBranchingUnitNode(hop.toStationId);
+
                   return (
                     <div
                       key={`${hop.fromStationId}-${hop.toStationId}-${idx}`}
@@ -427,25 +662,37 @@ export function LatencySimulator({
                           >
                             {String(idx + 1).padStart(2, '0')}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => onInspectStation(hop.fromStationId)}
-                            className="text-[12px] font-medium hover:underline truncate"
-                            style={{ color: 'var(--text-primary)' }}
-                          >
-                            {fromSt?.city ?? hop.fromStationId}
-                          </button>
+                          {fromIsBu ? (
+                            <span className="text-[12px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                              {fromName}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onInspectStation(hop.fromStationId)}
+                              className="text-[12px] font-medium hover:underline truncate"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {fromName}
+                            </button>
+                          )}
                           <span className="mono-data text-[11px]" style={{ color: 'var(--text-muted)' }}>
                             →
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => onInspectStation(hop.toStationId)}
-                            className="text-[12px] font-medium hover:underline truncate"
-                            style={{ color: 'var(--text-primary)' }}
-                          >
-                            {toSt?.city ?? hop.toStationId}
-                          </button>
+                          {toIsBu ? (
+                            <span className="text-[12px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                              {toName}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onInspectStation(hop.toStationId)}
+                              className="text-[12px] font-medium hover:underline truncate"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {toName}
+                            </button>
+                          )}
                         </div>
 
                         <span className="mono-data text-[11px] shrink-0" style={{ color: 'var(--text-primary)' }}>
@@ -465,7 +712,7 @@ export function LatencySimulator({
                           >
                             <Cable size={11} />
                             <span>{hop.label}</span>
-                            {hop.cableStatus === 'FAULT' && (
+                            {hop.isFaultedSegment && (
                               <span
                                 className="mono-data text-[9px] px-1 border"
                                 style={{
@@ -473,7 +720,7 @@ export function LatencySimulator({
                                   color: 'var(--status-fault)',
                                 }}
                               >
-                                FAULT
+                                FAULT ZONE
                               </span>
                             )}
                           </button>

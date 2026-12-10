@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpRight } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpRight, Search } from 'lucide-react';
 import { FAULT_EVENTS } from '../data/faults';
 import type { FaultCause, FaultEvent, FaultStatus } from '../data/types';
 import { formatCoordinates } from '../engine/projection';
@@ -12,6 +12,7 @@ interface FaultLedgerProps {
 }
 
 type StatusFilter = 'ALL' | 'ACTIVE' | 'REPAIRED';
+type CauseFilter = 'ALL' | FaultCause;
 type SortField = 'dateUtc' | 'cableName' | 'cause' | 'depthMeters' | 'status';
 
 const STATUS_LABEL: Record<FaultStatus, string> = {
@@ -20,13 +21,19 @@ const STATUS_LABEL: Record<FaultStatus, string> = {
   REPAIRED: 'REPAIRED',
 };
 
-const CAUSE_COLOR: Record<FaultCause, string> = {
-  ANCHOR_DRAG: 'var(--status-fault)',
-  SEISMIC_SLUMP: 'var(--status-fault)',
-  SHUNT_FAULT: 'var(--status-degraded)',
-  FISHING_TRAWL: 'var(--status-degraded)',
-  SCHEDULED_MAINTENANCE: 'var(--status-planned)',
+const CAUSE_META: Record<FaultCause, { label: string; color: string }> = {
+  ANCHOR_DRAG: { label: 'ANCHOR DRAG', color: '#EF4444' },
+  SEISMIC_SLUMP: { label: 'SEISMIC SLUMP', color: '#FF5500' },
+  SHUNT_FAULT: { label: 'SHUNT FAULT', color: '#EAB308' },
+  FISHING_TRAWL: { label: 'FISHING TRAWL', color: '#9494A3' },
+  SCHEDULED_MAINTENANCE: { label: 'MAINTENANCE', color: '#6366F1' },
 };
+
+function classifyDepth(depthMeters: number): string {
+  if (depthMeters < 200) return 'SHALLOW <200m';
+  if (depthMeters <= 3000) return 'SLOPE';
+  return 'ABYSSAL >3,000m';
+}
 
 export function FaultLedger({
   onLocateFault,
@@ -34,6 +41,8 @@ export function FaultLedger({
   breakpoint,
 }: FaultLedgerProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
+  const [causeFilter, setCauseFilter] = useState<CauseFilter>('ALL');
+  const [searchText, setSearchText] = useState('');
   const [sortField, setSortField] = useState<SortField>('dateUtc');
   const [sortAsc, setSortAsc] = useState(false);
 
@@ -46,10 +55,33 @@ export function FaultLedger({
   );
   const repairedCount = FAULT_EVENTS.length - activeCount;
 
+  // Segmented cause distribution across indexed incidents
+  const causeDistribution = useMemo(() => {
+    const counts = new Map<FaultCause, number>();
+    for (const ev of FAULT_EVENTS) {
+      counts.set(ev.cause, (counts.get(ev.cause) ?? 0) + 1);
+    }
+    return (Object.keys(CAUSE_META) as FaultCause[]).map((cause) => {
+      const count = counts.get(cause) ?? 0;
+      return {
+        cause,
+        count,
+        pct: Math.round((count / FAULT_EVENTS.length) * 100),
+        ...CAUSE_META[cause],
+      };
+    });
+  }, []);
+
   const filteredAndSorted = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
     const list = FAULT_EVENTS.filter((ev) => {
-      if (statusFilter === 'ACTIVE') return ev.status !== 'REPAIRED';
-      if (statusFilter === 'REPAIRED') return ev.status === 'REPAIRED';
+      if (statusFilter === 'ACTIVE' && ev.status === 'REPAIRED') return false;
+      if (statusFilter === 'REPAIRED' && ev.status !== 'REPAIRED') return false;
+      if (causeFilter !== 'ALL' && ev.cause !== causeFilter) return false;
+      if (q) {
+        const hay = `${ev.cableName} ${ev.vesselName ?? ''} ${ev.cause} ${ev.impactSummary}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
 
@@ -62,7 +94,7 @@ export function FaultLedger({
       }
       return sortAsc ? cmp : -cmp;
     });
-  }, [statusFilter, sortField, sortAsc]);
+  }, [statusFilter, causeFilter, searchText, sortField, sortAsc]);
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -84,56 +116,151 @@ export function FaultLedger({
       className="w-full h-full flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
-      {/* Ledger Header & Filters */}
+      {/* Ledger Header & Multi-Facet Filter Bar */}
       <div
-        className="shrink-0 px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3"
+        className="shrink-0 px-4 py-3 border-b flex flex-col gap-3"
         style={{
           backgroundColor: 'var(--bg-surface-1)',
           borderColor: 'var(--border-hairline)',
         }}
       >
-        <div>
-          <div className="micro-label">GLOBAL SUBSEA TELEMETRY LOG</div>
-          <h1 className="heading-xl mt-0.5">Fault & Outage Ledger</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="micro-label">GLOBAL SUBSEA TELEMETRY LOG</div>
+            <h1 className="heading-xl mt-0.5">Fault & Outage Ledger</h1>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Instant Text Filter */}
+            <div
+              className="flex items-center gap-2 px-2.5 border"
+              style={{
+                height: isMobile || isTablet ? '38px' : '32px',
+                minWidth: isMobile ? '100%' : '200px',
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-hairline)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <Search size={13} style={{ color: 'var(--text-muted)' }} />
+              <input
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="Filter cable or vessel..."
+                aria-label="Filter faults by cable or vessel name"
+                className="flex-1 bg-transparent border-0 outline-none text-[12px] placeholder:text-[var(--text-muted)]"
+                style={{ color: 'var(--text-primary)' }}
+              />
+            </div>
+
+            {/* Status Filter Pills */}
+            <div
+              className="flex items-center gap-1 p-1 border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-hairline)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+              role="group"
+              aria-label="Filter faults by status"
+            >
+              {(
+                [
+                  { key: 'ALL', label: `ALL (${FAULT_EVENTS.length})` },
+                  { key: 'ACTIVE', label: `ACTIVE (${activeCount})` },
+                  { key: 'REPAIRED', label: `REPAIRED (${repairedCount})` },
+                ] as const
+              ).map((tab) => {
+                const active = statusFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setStatusFilter(tab.key)}
+                    aria-pressed={active}
+                    className="mono-data text-[11px] px-2.5 tracking-wider transition-colors"
+                    style={{
+                      minHeight: isMobile || isTablet ? '36px' : '26px',
+                      borderRadius: 'var(--radius-xs)',
+                      backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
+                      border: active
+                        ? '1px solid var(--accent-signal-border)'
+                        : '1px solid transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Segmented Cause Distribution Bar + Interactive Cause Filter Chips */}
+        <div className="flex flex-col gap-2">
           <div
-            className="flex items-center gap-1 p-1 border"
+            className="w-full h-1.5 flex overflow-hidden border"
             style={{
               backgroundColor: 'var(--bg-canvas)',
               borderColor: 'var(--border-hairline)',
-              borderRadius: 'var(--radius-xs)',
             }}
-            role="group"
-            aria-label="Filter faults by status"
+            aria-hidden="true"
           >
-            {(
-              [
-                { key: 'ALL', label: `ALL (${FAULT_EVENTS.length})` },
-                { key: 'ACTIVE', label: `ACTIVE FAULTS (${activeCount})` },
-                { key: 'REPAIRED', label: `REPAIRED (${repairedCount})` },
-              ] as const
-            ).map((tab) => {
-              const active = statusFilter === tab.key;
+            {causeDistribution.map((seg) => (
+              <div
+                key={seg.cause}
+                style={{
+                  width: `${(seg.count / FAULT_EVENTS.length) * 100}%`,
+                  backgroundColor: seg.color,
+                  opacity: causeFilter === 'ALL' || causeFilter === seg.cause ? 0.9 : 0.2,
+                }}
+              />
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setCauseFilter('ALL')}
+              aria-pressed={causeFilter === 'ALL'}
+              className="mono-data text-[10px] px-2 py-1 border"
+              style={{
+                borderRadius: 'var(--radius-xs)',
+                borderColor:
+                  causeFilter === 'ALL' ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                backgroundColor:
+                  causeFilter === 'ALL' ? 'var(--accent-signal-dim)' : 'var(--bg-canvas)',
+                color: causeFilter === 'ALL' ? 'var(--text-primary)' : 'var(--text-muted)',
+              }}
+            >
+              ALL CAUSES
+            </button>
+            {causeDistribution.map((seg) => {
+              const active = causeFilter === seg.cause;
               return (
                 <button
-                  key={tab.key}
+                  key={seg.cause}
                   type="button"
-                  onClick={() => setStatusFilter(tab.key)}
+                  onClick={() => setCauseFilter(active ? 'ALL' : seg.cause)}
                   aria-pressed={active}
-                  className="mono-data text-[11px] px-2.5 tracking-wider transition-colors"
+                  className="mono-data text-[10px] px-2 py-1 border inline-flex items-center gap-1.5"
                   style={{
-                    minHeight: isMobile || isTablet ? '36px' : '28px',
                     borderRadius: 'var(--radius-xs)',
-                    backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
-                    border: active
-                      ? '1px solid var(--accent-signal-border)'
-                      : '1px solid transparent',
+                    borderColor: active ? 'var(--border-strong)' : 'var(--border-hairline)',
+                    backgroundColor: active ? 'var(--bg-surface-2)' : 'var(--bg-canvas)',
                     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                   }}
                 >
-                  {tab.label}
+                  <span
+                    className="inline-block w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: seg.color }}
+                  />
+                  <span>{seg.label}</span>
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    {seg.count} ({seg.pct}%)
+                  </span>
                 </button>
               );
             })}
@@ -143,7 +270,14 @@ export function FaultLedger({
 
       {/* Responsive Table (Desktop/Tablet) or Stacked Precision Ledger Cards (Mobile) */}
       <div className="flex-1 overflow-auto meridian-scroll">
-        {isMobile ? (
+        {filteredAndSorted.length === 0 ? (
+          <div
+            className="p-8 text-center mono-data text-[12px]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            NO INCIDENTS MATCH CURRENT FILTER CRITERIA.
+          </div>
+        ) : isMobile ? (
           <div
             className="flex flex-col divide-y"
             style={{ borderColor: 'var(--border-hairline)' }}
@@ -198,7 +332,7 @@ export function FaultLedger({
                     className="mono-data text-[10px] px-1.5 py-0.5 border shrink-0"
                     style={{
                       borderColor: 'var(--border-hairline)',
-                      color: CAUSE_COLOR[ev.cause],
+                      color: CAUSE_META[ev.cause].color,
                       borderRadius: 'var(--radius-xs)',
                     }}
                   >
@@ -211,13 +345,14 @@ export function FaultLedger({
                 </p>
 
                 <div className="flex items-center justify-between gap-2 pt-1">
-                  <div className="mono-data text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    -{ev.depthMeters.toLocaleString()} m · {ev.vesselName ?? 'PENDING'}
+                  <div className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    -{ev.depthMeters.toLocaleString()}m ({classifyDepth(ev.depthMeters)}) ·{' '}
+                    {ev.vesselName ?? 'PENDING'}
                   </div>
                   <button
                     type="button"
                     onClick={() => onLocateFault(ev)}
-                    className="mono-data text-[11px] px-3 min-h-[40px] inline-flex items-center gap-1.5 border"
+                    className="mono-data text-[11px] px-3 min-h-[40px] inline-flex items-center gap-1.5 border shrink-0"
                     style={{
                       backgroundColor: 'var(--bg-surface-2)',
                       borderColor: 'var(--border-strong)',
@@ -334,7 +469,7 @@ export function FaultLedger({
                       style={{
                         backgroundColor: 'var(--bg-surface-1)',
                         borderColor: 'var(--border-hairline)',
-                        color: CAUSE_COLOR[ev.cause],
+                        color: CAUSE_META[ev.cause].color,
                         borderRadius: 'var(--radius-xs)',
                       }}
                     >
@@ -344,6 +479,9 @@ export function FaultLedger({
                   <td className="px-4 py-3 align-top whitespace-nowrap">
                     <div className="mono-data text-[12px]" style={{ color: 'var(--text-primary)' }}>
                       -{ev.depthMeters.toLocaleString()} m
+                    </div>
+                    <div className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      {classifyDepth(ev.depthMeters)}
                     </div>
                     <div className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
                       {formatCoordinates(ev.coordinates)}
