@@ -1,10 +1,26 @@
-import { geoNaturalEarth1, geoInterpolate, type GeoProjection } from 'd3-geo';
-import { haversineKm } from './opticalPhysics';
+import {
+  geoDistance,
+  geoInterpolate,
+  geoNaturalEarth1,
+  geoOrthographic,
+  type GeoProjection,
+} from 'd3-geo';
+import {
+  calculateFiberRttMs,
+  calculateVacuumRttMs,
+  haversineKm,
+} from './opticalPhysics';
 
 export interface CameraTransform {
-  k: number;  // Zoom scale [1.0, 8.0]
+  k: number;  // Zoom scale [1.0, 8.0] in 2D
   tx: number; // Screen-space X translation
   ty: number; // Screen-space Y translation
+}
+
+export interface GlobeState {
+  lon: number;  // Center longitude [-180, 180]
+  lat: number;  // Center latitude [-75, 75]
+  zoom: number; // Zoom scale [1.0, 4.5]
 }
 
 export interface ScaleBarSpec {
@@ -12,8 +28,22 @@ export interface ScaleBarSpec {
   labelKm: string;
 }
 
+export interface GeodesicMeasurement {
+  pointA: [number, number];
+  pointB: [number, number];
+  distanceKm: number;
+  bearingDeg: number;
+  vacuumRttMs: number;
+  silicaRttMs: number;
+  hollowCoreRttMs: number;
+  arcPoints: [number, number][];
+  tickPoints: [number, number][];
+}
+
 export const MIN_ZOOM = 1.0;
 export const MAX_ZOOM = 8.0;
+export const GLOBE_MIN_ZOOM = 1.0;
+export const GLOBE_MAX_ZOOM = 4.5;
 
 export const INITIAL_TRANSFORM: CameraTransform = {
   k: 1.0,
@@ -21,9 +51,29 @@ export const INITIAL_TRANSFORM: CameraTransform = {
   ty: 0,
 };
 
+export const INITIAL_GLOBE: GlobeState = {
+  lon: 12,
+  lat: 18,
+  zoom: 1.0,
+};
+
+export function normalizeLon(lon: number): number {
+  let out = lon;
+  while (out > 180) out -= 360;
+  while (out < -180) out += 360;
+  return out;
+}
+
+export function clampGlobeLat(lat: number): number {
+  return Math.max(-75, Math.min(75, lat));
+}
+
+export function clampGlobeZoom(zoom: number): number {
+  return Math.max(GLOBE_MIN_ZOOM, Math.min(GLOBE_MAX_ZOOM, zoom));
+}
+
 /**
- * Create a Natural Earth 1 projection rotated to any continuous centerLon [-180, 180]
- * and fitted tightly to viewport dimensions.
+ * Create a Natural Earth 1 2D projection rotated to continuous centerLon [-180, 180].
  */
 export function createBaseProjection(
   width: number,
@@ -47,8 +97,60 @@ export function createBaseProjection(
 }
 
 /**
- * Compute continuous circular-mean longitude for a set of waypoints so any corridor—
- * Atlantic, Pacific, or trans-Americas westbound failover—renders without seam splits.
+ * Create a true 3D Orthographic spherical projection clipped cleanly at Earth's horizon.
+ */
+export function createOrthographicProjection(
+  width: number,
+  height: number,
+  globe: GlobeState,
+  rightInsetPx = 0
+): GeoProjection {
+  const visibleW = Math.max(width - rightInsetPx, 240);
+  const safeH = Math.max(height, 240);
+  const baseRadius = Math.min(visibleW, safeH) * 0.43;
+
+  return geoOrthographic()
+    .clipAngle(90)
+    .precision(0.35)
+    .rotate([-globe.lon, -globe.lat, 0])
+    .scale(baseRadius * clampGlobeZoom(globe.zoom))
+    .translate([visibleW * 0.5, safeH * 0.5]);
+}
+
+/**
+ * Exact O(1) hemisphere visibility check for 3D Orthographic globe mode.
+ */
+export function isPointVisibleOnGlobe(
+  lonLat: [number, number],
+  globeCenter: [number, number]
+): boolean {
+  return geoDistance(lonLat, globeCenter) <= Math.PI * 0.5 - 0.008;
+}
+
+/**
+ * Compute geographic centroid (circular mean lon + mean lat) for smooth 3D globe framing.
+ */
+export function computeGeoCentroid(waypoints: [number, number][]): [number, number] {
+  if (waypoints.length === 0) return [0, 15];
+  let sinLon = 0;
+  let cosLon = 0;
+  let latSum = 0;
+  for (const pt of waypoints) {
+    const rad = (pt[0] * Math.PI) / 180;
+    sinLon += Math.sin(rad);
+    cosLon += Math.cos(rad);
+    latSum += pt[1];
+  }
+  const lon =
+    Math.hypot(sinLon, cosLon) < 1e-4
+      ? 0
+      : (Math.atan2(sinLon, cosLon) * 180) / Math.PI;
+  const lat = clampGlobeLat(latSum / waypoints.length);
+  return [normalizeLon(lon), lat];
+}
+
+/**
+ * Compute continuous circular-mean longitude for 2D framing without seam splits.
  */
 export function computeOptimalCenterLon(waypoints: [number, number][]): number {
   if (waypoints.length === 0) return 0;
@@ -61,30 +163,78 @@ export function computeOptimalCenterLon(waypoints: [number, number][]): number {
     cosSum += Math.cos(rad);
   }
 
-  if (Math.hypot(sinSum, cosSum) < 1e-4) {
-    return 0;
-  }
+  if (Math.hypot(sinSum, cosSum) < 1e-4) return 0;
 
   const meanDeg = (Math.atan2(sinSum, cosSum) * 180) / Math.PI;
-
-  // Snap cleanly to canonical 0° Atlantic or 180° Pacific when close
   if (Math.abs(meanDeg) <= 45) return 0;
   if (Math.abs(meanDeg) >= 135) return 180;
   return Math.round(meanDeg);
 }
 
 /**
- * Clamp camera scale and translation so the globe remains reachable in the viewport.
+ * Compute forward spherical bearing azimuth in degrees [0.0, 360.0) from A to B.
  */
+export function computeInitialBearingDeg(
+  a: [number, number],
+  b: [number, number]
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const lat1 = toRad(a[1]);
+  const lat2 = toRad(b[1]);
+  const dLon = toRad(b[0] - a[0]);
+
+  const y = Math.sin(dLon) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+
+  const deg = (Math.atan2(y, x) * 180) / Math.PI;
+  return (deg + 360) % 360;
+}
+
+/**
+ * Compute complete geodesic measurement between two arbitrary coordinates on Earth.
+ */
+export function buildGeodesicMeasurement(
+  pointA: [number, number],
+  pointB: [number, number]
+): GeodesicMeasurement {
+  const distanceKm = Math.max(1, Math.round(haversineKm(pointA, pointB)));
+  const bearingDeg = computeInitialBearingDeg(pointA, pointB);
+  const interp = geoInterpolate(pointA, pointB);
+
+  const samples = Math.max(24, Math.min(96, Math.ceil(distanceKm / 180)));
+  const arcPoints: [number, number][] = [];
+  for (let i = 0; i <= samples; i++) {
+    arcPoints.push(interp(i / samples));
+  }
+
+  // Intermediate 1,000 km ruler ticks
+  const tickPoints: [number, number][] = [];
+  for (let d = 1000; d < distanceKm - 250; d += 1000) {
+    tickPoints.push(interp(d / distanceKm));
+  }
+
+  return {
+    pointA,
+    pointB,
+    distanceKm,
+    bearingDeg,
+    vacuumRttMs: calculateVacuumRttMs(distanceKm),
+    silicaRttMs: calculateFiberRttMs(distanceKm, 'G654E'),
+    hollowCoreRttMs: calculateFiberRttMs(distanceKm, 'HOLLOW_CORE'),
+    arcPoints,
+    tickPoints,
+  };
+}
+
 export function clampTransform(
   transform: CameraTransform,
   width: number,
   height: number
 ): CameraTransform {
   const k = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, transform.k));
-  if (k <= 1.0001) {
-    return { k: 1, tx: 0, ty: 0 };
-  }
+  if (k <= 1.0001) return { k: 1, tx: 0, ty: 0 };
 
   const marginX = width * 0.25;
   const marginY = height * 0.2;
@@ -100,9 +250,6 @@ export function clampTransform(
   };
 }
 
-/**
- * Zoom around a specific screen-space focal point (mouse cursor or pinch midpoint).
- */
 export function zoomAtPoint(
   current: CameraTransform,
   nextK: number,
@@ -114,16 +261,11 @@ export function zoomAtPoint(
   const clampedK = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextK));
   const worldX = (focalX - current.tx) / current.k;
   const worldY = (focalY - current.ty) / current.k;
-
   const tx = focalX - worldX * clampedK;
   const ty = focalY - worldY * clampedK;
-
   return clampTransform({ k: clampedK, tx, ty }, width, height);
 }
 
-/**
- * Project geographic [lon, lat] into transformed screen [x, y].
- */
 export function projectToScreen(
   projection: GeoProjection,
   transform: CameraTransform,
@@ -136,9 +278,6 @@ export function projectToScreen(
   return [base[0] * transform.k + transform.tx, base[1] * transform.k + transform.ty];
 }
 
-/**
- * Unproject screen [x, y] back into geographic [lon, lat].
- */
 export function screenToGeo(
   projection: GeoProjection,
   transform: CameraTransform,
@@ -164,10 +303,6 @@ export function screenToGeo(
   return [lon, lat];
 }
 
-/**
- * Compute camera transform centering a specific [lon, lat] coordinate inside the visible
- * canvas region (accounting for optional rightInsetPx occupied by an overlaid desktop drawer).
- */
 export function computeFlyToTransform(
   projection: GeoProjection,
   lonLat: [number, number],
@@ -185,10 +320,6 @@ export function computeFlyToTransform(
   return clampTransform({ k, tx, ty }, width, height);
 }
 
-/**
- * Compute a camera transform that frames a set of geographic waypoints comfortably
- * inside the visible canvas region, respecting rightInsetPx and current projection rotation.
- */
 export function computeBoundsTransform(
   projection: GeoProjection,
   waypoints: [number, number][],
@@ -244,9 +375,6 @@ export function computeBoundsTransform(
   );
 }
 
-/**
- * Geodesically densify geographic waypoints into smooth point sequences.
- */
 export function buildGeodesicChains(
   waypoints: [number, number][],
   subdivisionsPerSegment = 4
@@ -272,14 +400,15 @@ export function buildGeodesicChains(
 
 /**
  * Project precomputed geodesic chains into screen-space coordinates.
- * Automatically breaks polylines across the active projection seam.
+ * Works cleanly for BOTH 2D flat projections (seam breaking) AND 3D Orthographic globe (horizon culling).
  */
 export function projectChainsToScreen(
   projection: GeoProjection,
   transform: CameraTransform,
   chains: [number, number][][],
   viewportWidth: number,
-  stride = 1
+  stride = 1,
+  globeCenter?: [number, number] | null
 ): [number, number][][] {
   const jumpLimit = viewportWidth * 0.34 * transform.k;
   const projectedChains: [number, number][][] = [];
@@ -294,14 +423,23 @@ export function projectChainsToScreen(
       }
       const geo = chain[i];
       if (!geo) continue;
+
+      if (globeCenter && !isPointVisibleOnGlobe(geo, globeCenter)) {
+        if (segment.length >= 2) projectedChains.push(segment);
+        segment = [];
+        continue;
+      }
+
       const screen = projectToScreen(projection, transform, geo);
-      if (!screen) continue;
+      if (!screen) {
+        if (segment.length >= 2) projectedChains.push(segment);
+        segment = [];
+        continue;
+      }
 
       const prev = segment[segment.length - 1];
-      if (prev && Math.abs(screen[0] - prev[0]) > jumpLimit) {
-        if (segment.length >= 2) {
-          projectedChains.push(segment);
-        }
+      if (!globeCenter && prev && Math.abs(screen[0] - prev[0]) > jumpLimit) {
+        if (segment.length >= 2) projectedChains.push(segment);
         segment = [screen];
       } else {
         segment.push(screen);
@@ -316,10 +454,6 @@ export function projectChainsToScreen(
   return projectedChains;
 }
 
-/**
- * Interpolate an exact geographic [lon, lat] along a cable's main waypoints
- * for a given scrubbed distance in km (used for Bathymetry <-> Atlas sync).
- */
 export function interpolateCoordAtDistanceKm(
   waypoints: [number, number][],
   distanceKm: number,
@@ -359,10 +493,6 @@ export function interpolateCoordAtDistanceKm(
   return waypoints[waypoints.length - 1] ?? null;
 }
 
-/**
- * Interpolate a geographic [lon, lat] position along a multi-segment route for fraction in [0, 1].
- * Used by PING TRACE to race fiber and vacuum photons along exact spherical paths.
- */
 export function interpolateAlongRoute(
   segments: [number, number][][],
   fraction: number
@@ -411,25 +541,23 @@ export function interpolateAlongRoute(
   return flat[flat.length - 1] ?? null;
 }
 
-/**
- * Compute a dynamic metric scale bar calibrated to screen center latitude.
- */
 export function computeScaleBar(
   projection: GeoProjection,
   transform: CameraTransform,
   width: number,
-  height: number
+  height: number,
+  rightInsetPx = 0
 ): ScaleBarSpec {
-  const cx = width * 0.5;
+  const cx = Math.max(width - rightInsetPx, 200) * 0.5;
   const cy = height * 0.5;
-  const p1 = screenToGeo(projection, transform, cx - 40, cy);
-  const p2 = screenToGeo(projection, transform, cx + 40, cy);
+  const p1 = screenToGeo(projection, transform, cx - 36, cy);
+  const p2 = screenToGeo(projection, transform, cx + 36, cy);
 
   if (!p1 || !p2) {
     return { widthPx: 64, labelKm: '2,000 km' };
   }
 
-  const kmPerPx = Math.max(haversineKm(p1, p2) / 80, 0.5);
+  const kmPerPx = Math.max(haversineKm(p1, p2) / 72, 0.5);
   const niceSteps = [100, 200, 250, 500, 1000, 2000, 4000];
   let bestKm = 1000;
   let bestPx = 64;

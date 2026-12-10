@@ -2,7 +2,7 @@ import { geoInterpolate } from 'd3-geo';
 import { CABLE_BY_ID, SUBSEA_CABLES } from '../data/cables';
 import { CHOKEPOINT_BY_ID } from '../data/chokepoints';
 import { FAULT_EVENTS } from '../data/faults';
-import { STATION_BY_ID } from '../data/stations';
+import { EXCHANGE_HUBS, STATION_BY_ID } from '../data/stations';
 import type { CableStatus, ChokepointId, FiberProfileId, SubseaCable } from '../data/types';
 
 export const SPEED_OF_LIGHT_VACUUM_KM_S = 299_792.458;
@@ -108,7 +108,17 @@ export interface ChokepointImpactReport {
   affectedCableIds: string[];
   affectedCableNames: string[];
   severedCapacityTbps: number;
+  totalReroutedPairs: number;
+  totalIsolatedPairs: number;
   corridorImpacts: ChokepointCorridorImpact[];
+}
+
+export interface TimelineYearStats {
+  year: number;
+  commissionedCount: number;
+  totalCount: number;
+  cumulativeCapacityTbps: number;
+  cumulativeLengthKm: number;
 }
 
 interface GraphEdge {
@@ -731,7 +741,33 @@ const BENCHMARK_CORRIDORS: Array<{ label: string; originId: string; destinationI
 ];
 
 /**
- * Evaluate the global resilience impact of severing a strategic maritime chokepoint.
+ * Compute cumulative commissioned systems, capacity, and subsea fiber length up to a given RFS year.
+ */
+export function computeTimelineStats(year: number): TimelineYearStats {
+  let commissionedCount = 0;
+  let cumulativeCapacityTbps = 0;
+  let cumulativeLengthKm = 0;
+
+  for (const cable of SUBSEA_CABLES) {
+    if (cable.rfsYear <= year) {
+      commissionedCount += 1;
+      cumulativeCapacityTbps += cable.designCapacityTbps;
+      cumulativeLengthKm += cable.lengthKm;
+    }
+  }
+
+  return {
+    year,
+    commissionedCount,
+    totalCount: SUBSEA_CABLES.length,
+    cumulativeCapacityTbps,
+    cumulativeLengthKm,
+  };
+}
+
+/**
+ * Evaluate the global resilience impact of severing a strategic maritime chokepoint
+ * across all 66 global exchange-hub pairs, surfacing the top 4 most-impacted corridors.
  */
 export function computeChokepointImpact(
   chokepointId: ChokepointId,
@@ -763,38 +799,105 @@ export function computeChokepointImpact(
     severedCapacityTbps += c.designCapacityTbps;
   }
 
-  const corridorImpacts: ChokepointCorridorImpact[] = BENCHMARK_CORRIDORS.map((cor) => {
-    const base = computeOpticalPath(cor.originId, cor.destinationId, {
-      includePlanned,
-      fiberProfile,
-      avoidFaulted: false,
-      chokepointId: null,
-    });
-    const out = computeOpticalPath(cor.originId, cor.destinationId, {
-      includePlanned,
-      fiberProfile,
-      avoidFaulted: false,
-      chokepointId,
-    });
+  // Scan all 66 exchange-hub pairs to find the highest real-world latency impact corridors
+  const impactedPairs: ChokepointCorridorImpact[] = [];
+  let totalReroutedPairs = 0;
+  let totalIsolatedPairs = 0;
 
-    const baselineMs = base?.operationalRttMs ?? 0;
-    const outageMs = out ? out.operationalRttMs : null;
-    const deltaMs = outageMs !== null ? outageMs - baselineMs : null;
-    return {
-      label: cor.label,
-      originId: cor.originId,
-      destinationId: cor.destinationId,
-      baselineMs,
-      outageMs,
-      deltaMs,
-    };
+  for (let i = 0; i < EXCHANGE_HUBS.length; i++) {
+    for (let j = i + 1; j < EXCHANGE_HUBS.length; j++) {
+      const hubA = EXCHANGE_HUBS[i];
+      const hubB = EXCHANGE_HUBS[j];
+      if (!hubA || !hubB) continue;
+
+      const base = computeOpticalPath(hubA.id, hubB.id, {
+        includePlanned,
+        fiberProfile,
+        avoidFaulted: false,
+        chokepointId: null,
+      });
+      if (!base) continue;
+
+      const out = computeOpticalPath(hubA.id, hubB.id, {
+        includePlanned,
+        fiberProfile,
+        avoidFaulted: false,
+        chokepointId,
+      });
+
+      if (!out) {
+        totalIsolatedPairs += 1;
+        impactedPairs.push({
+          label: `${hubA.id.toUpperCase()} ↔ ${hubB.id.toUpperCase()}`,
+          originId: hubA.id,
+          destinationId: hubB.id,
+          baselineMs: base.operationalRttMs,
+          outageMs: null,
+          deltaMs: null,
+        });
+      } else if (out.totalDistanceKm !== base.totalDistanceKm) {
+        totalReroutedPairs += 1;
+        impactedPairs.push({
+          label: `${hubA.id.toUpperCase()} ↔ ${hubB.id.toUpperCase()}`,
+          originId: hubA.id,
+          destinationId: hubB.id,
+          baselineMs: base.operationalRttMs,
+          outageMs: out.operationalRttMs,
+          deltaMs: out.operationalRttMs - base.operationalRttMs,
+        });
+      }
+    }
+  }
+
+  // Rank isolated corridors first, then largest latency delta descending
+  impactedPairs.sort((a, b) => {
+    if (a.deltaMs === null && b.deltaMs === null) return 0;
+    if (a.deltaMs === null) return -1;
+    if (b.deltaMs === null) return 1;
+    return b.deltaMs - a.deltaMs;
   });
+
+  const corridorImpacts = impactedPairs.slice(0, 4);
+
+  // Fill with canonical fallback corridors only if fewer than 4 pairs were impacted
+  if (corridorImpacts.length < 4) {
+    for (const cor of BENCHMARK_CORRIDORS) {
+      if (corridorImpacts.length >= 4) break;
+      const exists = corridorImpacts.some(
+        (x) =>
+          (x.originId === cor.originId && x.destinationId === cor.destinationId) ||
+          (x.originId === cor.destinationId && x.destinationId === cor.originId)
+      );
+      if (exists) continue;
+      const base = computeOpticalPath(cor.originId, cor.destinationId, {
+        includePlanned,
+        fiberProfile,
+      });
+      const out = computeOpticalPath(cor.originId, cor.destinationId, {
+        includePlanned,
+        fiberProfile,
+        chokepointId,
+      });
+      const baselineMs = base?.operationalRttMs ?? 0;
+      const outageMs = out ? out.operationalRttMs : null;
+      corridorImpacts.push({
+        label: cor.label,
+        originId: cor.originId,
+        destinationId: cor.destinationId,
+        baselineMs,
+        outageMs,
+        deltaMs: outageMs !== null ? outageMs - baselineMs : null,
+      });
+    }
+  }
 
   return {
     chokepointId,
     affectedCableIds,
     affectedCableNames,
     severedCapacityTbps,
+    totalReroutedPairs,
+    totalIsolatedPairs,
     corridorImpacts,
   };
 }
