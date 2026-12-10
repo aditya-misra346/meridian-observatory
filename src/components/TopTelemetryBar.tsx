@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from 'react';
-import { AlertTriangle, Search } from 'lucide-react';
+import { AlertTriangle, List, Search } from 'lucide-react';
 import { SUBSEA_CABLES } from '../data/cables';
 import { FAULT_EVENTS } from '../data/faults';
 import type { AppView } from '../data/types';
@@ -8,6 +8,8 @@ import type { Breakpoint } from '../hooks/useViewport';
 interface TopTelemetryBarProps {
   activeView: AppView;
   onViewChange: (view: AppView) => void;
+  directoryOpen: boolean;
+  onToggleDirectory: () => void;
   onOpenCommand: () => void;
   breakpoint: Breakpoint;
 }
@@ -52,6 +54,8 @@ const UtcClock = memo(function UtcClock() {
 export function TopTelemetryBar({
   activeView,
   onViewChange,
+  directoryOpen,
+  onToggleDirectory,
   onOpenCommand,
   breakpoint,
 }: TopTelemetryBarProps) {
@@ -200,23 +204,43 @@ export function TopTelemetryBar({
         {isMobile && <UtcClock />}
 
         {(isTablet || isMobile) && (
-          <button
-            type="button"
-            onClick={() => onViewChange('ledger')}
-            className="flex items-center justify-center gap-1 px-2 border"
-            style={{
-              minWidth: '44px',
-              minHeight: '36px',
-              borderColor: 'rgba(239, 68, 68, 0.35)',
-              backgroundColor: 'rgba(239, 68, 68, 0.08)',
-              color: 'var(--status-fault)',
-              borderRadius: 'var(--radius-xs)',
-            }}
-            aria-label={`${ACTIVE_FAULT_COUNT} active faults`}
-          >
-            <AlertTriangle size={13} strokeWidth={1.75} />
-            <span className="mono-data text-[11px]">{ACTIVE_FAULT_COUNT}</span>
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={onToggleDirectory}
+              aria-pressed={directoryOpen}
+              className="flex items-center justify-center gap-1 px-2 border"
+              style={{
+                minWidth: '44px',
+                minHeight: isTablet ? '44px' : '36px',
+                borderColor: directoryOpen ? 'var(--accent-signal)' : 'var(--border-hairline)',
+                backgroundColor: directoryOpen ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
+                color: directoryOpen ? 'var(--accent-signal)' : 'var(--text-secondary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+              aria-label="Toggle System Directory index"
+            >
+              <List size={14} strokeWidth={1.75} />
+              {isTablet && <span className="mono-data text-[10px]">INDEX</span>}
+            </button>
+            <button
+              type="button"
+              onClick={() => onViewChange('ledger')}
+              className="flex items-center justify-center gap-1 px-2 border"
+              style={{
+                minWidth: '44px',
+                minHeight: isTablet ? '44px' : '36px',
+                borderColor: 'rgba(239, 68, 68, 0.35)',
+                backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                color: 'var(--status-fault)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+              aria-label={`${ACTIVE_FAULT_COUNT} active faults`}
+            >
+              <AlertTriangle size={13} strokeWidth={1.75} />
+              <span className="mono-data text-[11px]">{ACTIVE_FAULT_COUNT}</span>
+            </button>
+          </>
         )}
 
         <button
@@ -224,7 +248,7 @@ export function TopTelemetryBar({
           onClick={onOpenCommand}
           className={`flex items-center ${isMobile ? 'justify-center' : 'justify-between gap-2.5 px-2.5'} border transition-colors`}
           style={{
-            height: isDesktop ? '28px' : '36px',
+            height: isDesktop ? '28px' : isTablet ? '44px' : '36px',
             minWidth: isMobile ? '44px' : isTablet ? '148px' : '196px',
             backgroundColor: 'var(--bg-surface-2)',
             borderColor: 'var(--border-hairline)',

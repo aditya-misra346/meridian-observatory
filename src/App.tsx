@@ -11,6 +11,8 @@ import type {
   DossierSelection,
   FaultEvent,
   FiberProfileId,
+  MapMode,
+  PingRunSpec,
 } from './data/types';
 import { computeOpticalPath } from './engine/opticalPhysics';
 import { computeOptimalCenterLon } from './engine/projection';
@@ -18,10 +20,13 @@ import { useViewport } from './hooks/useViewport';
 import { CableCompareModal } from './components/CableCompareModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DossierDrawer } from './components/DossierDrawer';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FaultLedger } from './components/FaultLedger';
 import { LatencySimulator } from './components/LatencySimulator';
 import { SideRail } from './components/SideRail';
 import { SubseaCanvas, type CameraTargetRequest } from './components/SubseaCanvas';
+import { SystemDirectory } from './components/SystemDirectory';
+import { TIMELINE_MAX_YEAR, TimelineScrubber } from './components/TimelineScrubber';
 import { TopTelemetryBar } from './components/TopTelemetryBar';
 
 const ACTIVE_FAULT_COUNT = FAULT_EVENTS.filter((f) => f.status !== 'REPAIRED').length;
@@ -30,7 +35,9 @@ function readInitialUrlState() {
   if (typeof window === 'undefined') {
     return {
       view: 'atlas' as AppView,
+      mapMode: '2d' as MapMode,
       selection: null as DossierSelection,
+      compare: null as string | null,
       from: 'bom',
       to: 'fra',
       avoidFaults: false,
@@ -46,6 +53,8 @@ function readInitialUrlState() {
   const view: AppView =
     rawView === 'simulator' || rawView === 'ledger' ? rawView : 'atlas';
 
+  const mapMode: MapMode = params.get('mode') === 'globe' ? '3d' : '2d';
+
   const cableParam = params.get('cable');
   const stationParam = params.get('station');
   let selection: DossierSelection = null;
@@ -54,6 +63,15 @@ function readInitialUrlState() {
   } else if (stationParam && STATION_BY_ID.has(stationParam)) {
     selection = { type: 'station', id: stationParam };
   }
+
+  const compareParam = params.get('compare');
+  const compare =
+    selection?.type === 'cable' &&
+    compareParam &&
+    compareParam !== selection.id &&
+    CABLE_BY_ID.has(compareParam)
+      ? compareParam
+      : null;
 
   const fromParam = params.get('from');
   const toParam = params.get('to');
@@ -80,7 +98,9 @@ function readInitialUrlState() {
 
   return {
     view,
+    mapMode,
     selection,
+    compare,
     from,
     to,
     avoidFaults: params.get('avoidFaults') === '1',
@@ -96,14 +116,21 @@ export function App() {
   const initial = useMemo(readInitialUrlState, []);
 
   const [activeView, setActiveView] = useState<AppView>(initial.view);
+  const [mapMode, setMapMode] = useState<MapMode>(initial.mapMode);
   const [atlasFilter, setAtlasFilter] = useState<AtlasFilter>('ALL');
   const [selection, setSelection] = useState<DossierSelection>(initial.selection);
-  const [compareCableBId, setCompareCableBId] = useState<string | null>(null);
+  const [compareCableBId, setCompareCableBId] = useState<string | null>(initial.compare);
   const [focusedFault, setFocusedFault] = useState<FaultEvent | null>(null);
   const [commandOpen, setCommandOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [directoryOpen, setDirectoryOpen] = useState(false);
+  const [externalHoveredCableId, setExternalHoveredCableId] = useState<string | null>(null);
+  const [measureActive, setMeasureActive] = useState(false);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [timelineYear, setTimelineYear] = useState<number>(TIMELINE_MAX_YEAR);
   const [layersToggleSeq, setLayersToggleSeq] = useState(0);
   const [centerLon, setCenterLon] = useState<number>(initial.centerLon);
+  const [manualCenterSeq, setManualCenterSeq] = useState(0);
   const [scrubDistanceKm, setScrubDistanceKm] = useState<number | null>(null);
   const [mobileMapExpanded, setMobileMapExpanded] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
@@ -118,9 +145,9 @@ export function App() {
     initial.chokepoint
   );
 
-  // PING TRACE Photon Race state
-  const [pingRunning, setPingRunning] = useState(false);
-  const [pingElapsedMs, setPingElapsedMs] = useState<number | null>(null);
+  // Zero-re-render PING TRACE Photon Race state (immutable run spec; single timeout cleanup)
+  const pingRunSeqRef = useRef(0);
+  const [pingRun, setPingRun] = useState<PingRunSpec | null>(null);
 
   // Camera flight requests
   const cameraReqSeq = useRef(0);
@@ -136,6 +163,65 @@ export function App() {
     []
   );
 
+  const handleManualCenterLon = useCallback((lon: number) => {
+    setCenterLon(lon);
+    setManualCenterSeq((prev) => prev + 1);
+    setLiveStatus(
+      lon === 180
+        ? 'Centered projection on 180° Pacific.'
+        : lon === 0
+        ? 'Centered projection on 0° Atlantic.'
+        : `Centered projection on ${lon}° longitude.`
+    );
+  }, []);
+
+  const handleMapModeChange = useCallback((nextMode: MapMode) => {
+    setMapMode(nextMode);
+    setLiveStatus(
+      nextMode === '3d'
+        ? 'Switched to 3D Orthographic Globe projection.'
+        : 'Switched to 2D Natural Earth Vector Atlas.'
+    );
+  }, []);
+
+  const handleToggleDirectory = useCallback(() => {
+    setDirectoryOpen((prev) => {
+      const next = !prev;
+      if (next && activeView === 'ledger') {
+        setActiveView('atlas');
+      }
+      if (!next) {
+        setExternalHoveredCableId(null);
+      }
+      return next;
+    });
+  }, [activeView]);
+
+  const handleToggleTimeline = useCallback(() => {
+    setTimelineOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setTimelineYear(TIMELINE_MAX_YEAR);
+        setLiveStatus('Opened subsea backbone RFS history scrubber.');
+      } else {
+        setLiveStatus('Closed subsea backbone history scrubber.');
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleMeasure = useCallback(() => {
+    setMeasureActive((prev) => {
+      const next = !prev;
+      setLiveStatus(
+        next
+          ? 'Geodesic measure tool active. Click two points on the map.'
+          : 'Exited geodesic measure tool.'
+      );
+      return next;
+    });
+  }, []);
+
   // Compute simulated optical path + failover baseline comparison
   const simulatedPath = useMemo(() => {
     if (activeView !== 'simulator') return null;
@@ -145,7 +231,15 @@ export function App() {
       fiberProfile,
       chokepointId: activeChokepointId,
     });
-  }, [activeView, originId, destinationId, avoidFaulted, includePlanned, fiberProfile, activeChokepointId]);
+  }, [
+    activeView,
+    originId,
+    destinationId,
+    avoidFaulted,
+    includePlanned,
+    fiberProfile,
+    activeChokepointId,
+  ]);
 
   const failoverBaselinePath = useMemo(() => {
     if (activeView !== 'simulator' || (!avoidFaulted && !activeChokepointId) || !simulatedPath) {
@@ -172,38 +266,46 @@ export function App() {
     fiberProfile,
   ]);
 
-  // Run PING TRACE scaled photon animation loop (100x slow-motion, ~3.2s round trip)
+  // Schedule single cleanup timeout for PING TRACE (ZERO React re-renders during flight)
   useEffect(() => {
-    if (!pingRunning || !simulatedPath || viewport.prefersReducedMotion) {
-      setPingElapsedMs(null);
-      return;
-    }
-
-    const totalRttMs = simulatedPath.operationalRttMs;
-    const animDurationMs = Math.max(2200, Math.min(4800, totalRttMs * 22));
-    const startTime = performance.now();
-    let rafId = 0;
-
-    const tick = (now: number) => {
-      const frac = Math.min(1, (now - startTime) / animDurationMs);
-      setPingElapsedMs(frac * totalRttMs);
-      if (frac < 1) {
-        rafId = requestAnimationFrame(tick);
-      } else {
-        setPingRunning(false);
-        setPingElapsedMs(null);
-      }
-    };
-
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [pingRunning, simulatedPath, viewport.prefersReducedMotion]);
+    if (!pingRun) return;
+    const timeoutId = window.setTimeout(() => {
+      setPingRun((curr) => (curr && curr.id === pingRun.id ? null : curr));
+    }, pingRun.animDurationMs + 80);
+    return () => window.clearTimeout(timeoutId);
+  }, [pingRun]);
 
   // Stop ping trace cleanly whenever route or view changes
   useEffect(() => {
-    setPingRunning(false);
-    setPingElapsedMs(null);
-  }, [activeView, originId, destinationId, avoidFaulted, includePlanned, fiberProfile, activeChokepointId]);
+    setPingRun(null);
+  }, [
+    activeView,
+    originId,
+    destinationId,
+    avoidFaulted,
+    includePlanned,
+    fiberProfile,
+    activeChokepointId,
+  ]);
+
+  const handleTogglePingTrace = useCallback(() => {
+    if (viewport.prefersReducedMotion || !simulatedPath) {
+      setPingRun(null);
+      return;
+    }
+    setPingRun((prev) => {
+      if (prev) return null;
+      pingRunSeqRef.current += 1;
+      const totalRttMs = simulatedPath.operationalRttMs;
+      const animDurationMs = Math.max(2200, Math.min(4800, totalRttMs * 22));
+      return {
+        id: pingRunSeqRef.current,
+        startTimeMs: performance.now(),
+        totalRttMs,
+        animDurationMs,
+      };
+    });
+  }, [simulatedPath, viewport.prefersReducedMotion]);
 
   // Dynamic Document <title>
   useEffect(() => {
@@ -231,15 +333,24 @@ export function App() {
       document.title = `Fault Ledger (${ACTIVE_FAULT_COUNT} Active) — MERIDIAN`;
       return;
     }
-    document.title = 'MERIDIAN — Global Subsea Fiber & Physical Internet Observatory';
-  }, [activeView, selection, simulatedPath, originId, destinationId]);
+    document.title =
+      mapMode === '3d'
+        ? 'MERIDIAN 3D Globe — Global Subsea Fiber Observatory'
+        : 'MERIDIAN — Global Subsea Fiber & Physical Internet Observatory';
+  }, [activeView, mapMode, selection, simulatedPath, originId, destinationId]);
 
-  // URL Deep-Link Synchronization
+  // URL Deep-Link Synchronization (includes ?mode=globe & ?compare=<id>)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams();
     if (activeView !== 'atlas') params.set('view', activeView);
-    if (selection?.type === 'cable') params.set('cable', selection.id);
+    if (mapMode === '3d') params.set('mode', 'globe');
+    if (selection?.type === 'cable') {
+      params.set('cable', selection.id);
+      if (compareCableBId && compareCableBId !== selection.id) {
+        params.set('compare', compareCableBId);
+      }
+    }
     if (selection?.type === 'station') params.set('station', selection.id);
     if (activeView === 'simulator') {
       params.set('from', originId);
@@ -249,15 +360,19 @@ export function App() {
       if (fiberProfile !== 'G654E') params.set('fiber', fiberProfile);
       if (activeChokepointId) params.set('chokepoint', activeChokepointId);
     }
-    if (centerLon === 180) params.set('proj', 'pacific');
-    else if (centerLon !== 0) params.set('proj', String(centerLon));
+    if (mapMode === '2d') {
+      if (centerLon === 180) params.set('proj', 'pacific');
+      else if (centerLon !== 0) params.set('proj', String(centerLon));
+    }
 
     const query = params.toString();
     const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}`;
     window.history.replaceState(null, '', nextUrl);
   }, [
     activeView,
+    mapMode,
     selection,
+    compareCableBId,
     originId,
     destinationId,
     avoidFaulted,
@@ -288,7 +403,7 @@ export function App() {
     [issueCameraRequest]
   );
 
-  // Fix Bug #2: Frame deep-linked cable or station automatically on initial mount
+  // Frame deep-linked cable or station automatically on initial mount
   useEffect(() => {
     if (initialDeepLinkFramedRef.current) return;
     initialDeepLinkFramedRef.current = true;
@@ -308,13 +423,16 @@ export function App() {
       if (activeView === 'ledger') {
         setActiveView('atlas');
       }
+      if (viewport.isMobile) {
+        setDirectoryOpen(false);
+      }
       setFocusedFault(null);
       setCompareCableBId(null);
       setSelection({ type: 'cable', id: cableId });
       handleFocusCable(cableId);
       if (cable) setLiveStatus(`Inspecting ${cable.name} technical dossier.`);
     },
-    [activeView, handleFocusCable]
+    [activeView, viewport.isMobile, handleFocusCable]
   );
 
   const handleInspectStation = useCallback(
@@ -337,6 +455,7 @@ export function App() {
       setActiveView('atlas');
       setAtlasFilter('ALL');
       setCompareCableBId(null);
+      setDirectoryOpen(false);
       setFocusedFault(fault);
       setSelection({ type: 'cable', id: fault.cableId });
       setCenterLon(computeOptimalCenterLon([fault.coordinates]));
@@ -354,6 +473,7 @@ export function App() {
       }
       setSelection(null);
       setCompareCableBId(null);
+      setDirectoryOpen(false);
       setFocusedFault(null);
       setActiveView('simulator');
       setLiveStatus('Opened optical path simulator.');
@@ -366,9 +486,16 @@ export function App() {
     setDestinationId(dest);
     setSelection(null);
     setCompareCableBId(null);
+    setDirectoryOpen(false);
     setFocusedFault(null);
     setActiveView('simulator');
     setLiveStatus(`Tracing optical path from ${orig.toUpperCase()} to ${dest.toUpperCase()}.`);
+  }, []);
+
+  const handleSelectCorridor = useCallback((orig: string, dest: string) => {
+    setOriginId(orig);
+    setDestinationId(dest);
+    setLiveStatus(`Loaded corridor ${orig.toUpperCase()} to ${dest.toUpperCase()}.`);
   }, []);
 
   const handleOpenCompare = useCallback((cableAId: string) => {
@@ -452,6 +579,15 @@ export function App() {
           setShortcutsOpen(false);
           return;
         }
+        if (measureActive) {
+          setMeasureActive(false);
+          return;
+        }
+        if (directoryOpen) {
+          setDirectoryOpen(false);
+          setExternalHoveredCableId(null);
+          return;
+        }
         if (selection) {
           setSelection(null);
           return;
@@ -464,24 +600,35 @@ export function App() {
 
       if (isEditable || commandOpen || compareCableBId) return;
 
+      const lower = e.key.toLowerCase();
       if (e.key === '1') {
         setActiveView('atlas');
         setLiveStatus('Switched to Subsea Vector Atlas.');
       } else if (e.key === '2') {
         setActiveView('simulator');
+        setDirectoryOpen(false);
         setLiveStatus('Switched to Optical Path Simulator.');
       } else if (e.key === '3') {
         setActiveView('ledger');
         setSelection(null);
+        setDirectoryOpen(false);
         setLiveStatus('Switched to Fault and Outage Ledger.');
       } else if (e.key === '?') {
         e.preventDefault();
         setShortcutsOpen((prev) => !prev);
-      } else if (e.key.toLowerCase() === 'p') {
-        setCenterLon((prev) => (Math.abs(prev) >= 90 ? 0 : 180));
-      } else if (e.key.toLowerCase() === 'l') {
+      } else if (lower === 'g') {
+        handleMapModeChange(mapMode === '2d' ? '3d' : '2d');
+      } else if (lower === 'm') {
+        handleToggleMeasure();
+      } else if (lower === 't') {
+        handleToggleTimeline();
+      } else if (lower === 'i') {
+        handleToggleDirectory();
+      } else if (lower === 'p') {
+        handleManualCenterLon(Math.abs(centerLon) >= 90 ? 0 : 180);
+      } else if (lower === 'l') {
         setLayersToggleSeq((prev) => prev + 1);
-      } else if (e.key.toLowerCase() === 'c' && selection?.type === 'cable') {
+      } else if (lower === 'c' && selection?.type === 'cable') {
         handleOpenCompare(selection.id);
       } else if (e.key === '+' || e.key === '=') {
         issueCameraRequest({ kind: 'zoomDelta', zoomFactor: 1.4 });
@@ -514,10 +661,19 @@ export function App() {
     commandOpen,
     compareCableBId,
     shortcutsOpen,
+    measureActive,
+    directoryOpen,
     selection,
     focusedFault,
+    mapMode,
+    centerLon,
     handleFocusCable,
     handleOpenCompare,
+    handleMapModeChange,
+    handleToggleMeasure,
+    handleToggleTimeline,
+    handleToggleDirectory,
+    handleManualCenterLon,
     issueCameraRequest,
   ]);
 
@@ -539,8 +695,13 @@ export function App() {
         activeView={activeView}
         onViewChange={(view) => {
           setActiveView(view);
-          if (view === 'ledger') setSelection(null);
+          if (view === 'ledger') {
+            setSelection(null);
+            setDirectoryOpen(false);
+          }
         }}
+        directoryOpen={directoryOpen}
+        onToggleDirectory={handleToggleDirectory}
         onOpenCommand={() => setCommandOpen(true)}
         breakpoint={viewport.breakpoint}
       />
@@ -551,8 +712,13 @@ export function App() {
             activeView={activeView}
             onViewChange={(view) => {
               setActiveView(view);
-              if (view === 'ledger') setSelection(null);
+              if (view === 'ledger') {
+                setSelection(null);
+                setDirectoryOpen(false);
+              }
             }}
+            directoryOpen={directoryOpen}
+            onToggleDirectory={handleToggleDirectory}
             onOpenShortcuts={() => setShortcutsOpen(true)}
             breakpoint={viewport.breakpoint}
           />
@@ -563,6 +729,21 @@ export function App() {
             viewport.isMobile && activeView === 'simulator' ? 'flex-col' : 'flex-row'
           }`}
         >
+          {/* Left Docked System Directory Index (Desktop / Tablet / Mobile Drawer) */}
+          {showCanvas && directoryOpen && !(activeView === 'simulator' && !viewport.isDesktop) && (
+            <SystemDirectory
+              isOpen={directoryOpen}
+              selectedCableId={selection?.type === 'cable' ? selection.id : null}
+              onHoverCable={setExternalHoveredCableId}
+              onSelectCable={handleInspectCable}
+              onClose={() => {
+                setDirectoryOpen(false);
+                setExternalHoveredCableId(null);
+              }}
+              breakpoint={viewport.breakpoint}
+            />
+          )}
+
           {activeView === 'simulator' && !viewport.isMobile && !hideTabletSimForDossier && (
             <LatencySimulator
               originId={originId}
@@ -571,15 +752,16 @@ export function App() {
               includePlanned={includePlanned}
               fiberProfile={fiberProfile}
               activeChokepointId={activeChokepointId}
-              pingElapsedMs={pingElapsedMs}
+              pingRun={pingRun}
               onChangeOrigin={setOriginId}
               onChangeDestination={setDestinationId}
+              onSelectCorridor={handleSelectCorridor}
               onSwap={handleSwapHubs}
               onToggleAvoidFaulted={() => setAvoidFaulted((prev) => !prev)}
               onToggleIncludePlanned={() => setIncludePlanned((prev) => !prev)}
               onChangeFiberProfile={setFiberProfile}
               onChangeChokepoint={setActiveChokepointId}
-              onTogglePingTrace={() => setPingRunning((prev) => !prev)}
+              onTogglePingTrace={handleTogglePingTrace}
               result={simulatedPath}
               failoverBaseline={failoverBaselinePath}
               onInspectCable={handleInspectCable}
@@ -594,40 +776,62 @@ export function App() {
             <div
               className={
                 viewport.isMobile && activeView === 'simulator'
-                  ? `w-full shrink-0 border-b transition-[height] duration-150 ${
+                  ? `relative w-full shrink-0 border-b transition-[height] duration-150 ${
                       mobileMapExpanded ? 'h-[58%]' : 'h-[34%]'
                     }`
-                  : 'flex-1 min-w-0 h-full'
+                  : 'relative flex-1 min-w-0 h-full'
               }
               style={{ borderColor: 'var(--border-hairline)' }}
             >
-              <SubseaCanvas
-                selection={selection}
-                compareCableId={compareCableBId}
-                onSelect={(next) => {
-                  setSelection(next);
-                  setCompareCableBId(null);
-                  setFocusedFault(null);
-                }}
-                atlasFilter={atlasFilter}
-                onFilterChange={setAtlasFilter}
-                simulatedPath={simulatedPath}
-                failoverBaselinePath={failoverBaselinePath}
-                activeChokepointId={activeView === 'simulator' ? activeChokepointId : null}
-                pingElapsedMs={pingElapsedMs}
-                focusedFault={focusedFault}
-                onSelectFaultPin={handleLocateFault}
-                onClearFaultFocus={() => setFocusedFault(null)}
-                cameraRequest={cameraRequest}
-                centerLon={centerLon}
-                onCenterLonChange={setCenterLon}
-                layersToggleSeq={layersToggleSeq}
-                scrubDistanceKm={scrubDistanceKm}
-                rightInsetPx={desktopDrawerInsetPx}
-                isMobile={viewport.isMobile}
-                isTablet={viewport.isTablet}
-                prefersReducedMotion={viewport.prefersReducedMotion}
-              />
+              <ErrorBoundary scopeLabel="CARTOGRAPHIC ENGINE INTERRUPTED">
+                <SubseaCanvas
+                  mapMode={mapMode}
+                  onMapModeChange={handleMapModeChange}
+                  selection={selection}
+                  compareCableId={compareCableBId}
+                  externalHoveredCableId={externalHoveredCableId}
+                  onSelect={(next) => {
+                    setSelection(next);
+                    setCompareCableBId(null);
+                    setFocusedFault(null);
+                  }}
+                  atlasFilter={atlasFilter}
+                  onFilterChange={setAtlasFilter}
+                  timelineYear={timelineOpen ? timelineYear : null}
+                  timelineOpen={timelineOpen}
+                  onToggleTimeline={handleToggleTimeline}
+                  measureActive={measureActive}
+                  onToggleMeasure={handleToggleMeasure}
+                  simulatedPath={simulatedPath}
+                  failoverBaselinePath={failoverBaselinePath}
+                  activeChokepointId={activeView === 'simulator' ? activeChokepointId : null}
+                  pingRun={pingRun}
+                  focusedFault={focusedFault}
+                  onSelectFaultPin={handleLocateFault}
+                  onClearFaultFocus={() => setFocusedFault(null)}
+                  cameraRequest={cameraRequest}
+                  centerLon={centerLon}
+                  manualCenterSeq={manualCenterSeq}
+                  onManualCenterLon={handleManualCenterLon}
+                  layersToggleSeq={layersToggleSeq}
+                  scrubDistanceKm={scrubDistanceKm}
+                  rightInsetPx={desktopDrawerInsetPx}
+                  isMobile={viewport.isMobile}
+                  isTablet={viewport.isTablet}
+                  prefersReducedMotion={viewport.prefersReducedMotion}
+                />
+              </ErrorBoundary>
+
+              {timelineOpen && activeView === 'atlas' && (
+                <TimelineScrubber
+                  selectedYear={timelineYear}
+                  onChangeYear={setTimelineYear}
+                  onClose={() => setTimelineOpen(false)}
+                  rightInsetPx={desktopDrawerInsetPx}
+                  isMobile={viewport.isMobile}
+                  prefersReducedMotion={viewport.prefersReducedMotion}
+                />
+              )}
             </div>
           )}
 
@@ -640,15 +844,16 @@ export function App() {
                 includePlanned={includePlanned}
                 fiberProfile={fiberProfile}
                 activeChokepointId={activeChokepointId}
-                pingElapsedMs={pingElapsedMs}
+                pingRun={pingRun}
                 onChangeOrigin={setOriginId}
                 onChangeDestination={setDestinationId}
+                onSelectCorridor={handleSelectCorridor}
                 onSwap={handleSwapHubs}
                 onToggleAvoidFaulted={() => setAvoidFaulted((prev) => !prev)}
                 onToggleIncludePlanned={() => setIncludePlanned((prev) => !prev)}
                 onChangeFiberProfile={setFiberProfile}
                 onChangeChokepoint={setActiveChokepointId}
-                onTogglePingTrace={() => setPingRunning((prev) => !prev)}
+                onTogglePingTrace={handleTogglePingTrace}
                 result={simulatedPath}
                 failoverBaseline={failoverBaselinePath}
                 onInspectCable={handleInspectCable}
@@ -698,8 +903,11 @@ export function App() {
             setActiveView(view);
             if (view === 'ledger' || view === 'simulator') {
               setSelection(null);
+              setDirectoryOpen(false);
             }
           }}
+          directoryOpen={directoryOpen}
+          onToggleDirectory={handleToggleDirectory}
           onOpenShortcuts={() => setShortcutsOpen(true)}
           breakpoint={viewport.breakpoint}
         />
@@ -732,7 +940,7 @@ export function App() {
         >
           <div
             ref={shortcutsDialogRef}
-            className="w-full max-w-[430px] border"
+            className="w-full max-w-[440px] border"
             style={{
               backgroundColor: 'var(--bg-surface-2)',
               borderColor: 'var(--border-strong)',
@@ -767,19 +975,23 @@ export function App() {
               </button>
             </div>
             <div
-              className="p-4 flex flex-col gap-2.5 text-[13px]"
+              className="p-4 flex flex-col gap-2 text-[13px]"
               style={{ color: 'var(--text-secondary)' }}
             >
               {(
                 [
                   ['⌘K / Ctrl+K', 'Open global search command palette'],
                   ['1 / 2 / 3', 'Switch Atlas / Simulator / Fault Ledger'],
-                  ['← / →', 'Cycle cables in Dossier (or scrub Bathymetry)'],
-                  ['C', 'Compare selected cable side-by-side'],
+                  ['G', 'Toggle 2D Vector Atlas / 3D Orthographic Globe'],
+                  ['M', 'Toggle Great-Circle Geodesic Measure tool'],
+                  ['T', 'Toggle 2016–2025 Backbone History scrubber'],
+                  ['I', 'Toggle System Directory index panel'],
                   ['L', 'Toggle Cartographic Layers popover'],
-                  ['P', 'Toggle 0° Atlantic / 180° Pacific center'],
+                  ['P', 'Toggle 0° Atlantic / 180° Pacific center (2D)'],
+                  ['C', 'Compare selected cable side-by-side'],
+                  ['← / →', 'Cycle cables in Dossier (or scrub Bathymetry)'],
                   ['+ / − / 0', 'Zoom in, zoom out, or Fit All'],
-                  ['Esc', 'Dismiss popover, modal, dossier, or reticle'],
+                  ['Esc', 'Dismiss popover, tool, modal, dossier, or reticle'],
                   ['?', 'Toggle keyboard shortcuts dialog'],
                 ] as const
               ).map(([keys, desc]) => (

@@ -1,10 +1,12 @@
-import { Activity, AlertTriangle, Globe, HelpCircle } from 'lucide-react';
+import { Activity, AlertTriangle, Globe, HelpCircle, List } from 'lucide-react';
 import type { AppView } from '../data/types';
 import type { Breakpoint } from '../hooks/useViewport';
 
 interface SideRailProps {
   activeView: AppView;
   onViewChange: (view: AppView) => void;
+  directoryOpen: boolean;
+  onToggleDirectory: () => void;
   onOpenShortcuts: () => void;
   breakpoint: Breakpoint;
 }
@@ -36,6 +38,8 @@ const NAV_ITEMS: Array<{
 export function SideRail({
   activeView,
   onViewChange,
+  directoryOpen,
+  onToggleDirectory,
   onOpenShortcuts,
   breakpoint,
 }: SideRailProps) {
@@ -152,6 +156,53 @@ export function SideRail({
             </div>
           );
         })}
+
+        <span
+          className="w-6 h-px my-1"
+          style={{ backgroundColor: 'var(--border-hairline)' }}
+          aria-hidden="true"
+        />
+
+        {/* System Directory Index Toggle */}
+        <div className="relative group w-full flex justify-center">
+          <button
+            type="button"
+            onClick={onToggleDirectory}
+            aria-label="System Directory Index (Shortcut I)"
+            aria-pressed={directoryOpen}
+            className="w-10 h-10 flex items-center justify-center border transition-colors"
+            style={{
+              borderRadius: 'var(--radius-xs)',
+              backgroundColor: directoryOpen ? 'var(--accent-signal-dim)' : 'transparent',
+              borderColor: directoryOpen ? 'var(--accent-signal)' : 'transparent',
+              color: directoryOpen ? 'var(--accent-signal)' : 'var(--text-secondary)',
+            }}
+          >
+            <List size={18} strokeWidth={1.6} />
+          </button>
+          <div
+            className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity absolute left-[54px] top-1/2 -translate-y-1/2 z-30 whitespace-nowrap px-2.5 py-1.5 border flex items-center gap-2"
+            style={{
+              backgroundColor: 'var(--bg-surface-2)',
+              borderColor: 'var(--border-strong)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <span className="text-[12px]" style={{ color: 'var(--text-primary)' }}>
+              System Directory
+            </span>
+            <kbd
+              className="mono-data text-[10px] px-1 border"
+              style={{
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-muted)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              I
+            </kbd>
+          </div>
+        </div>
       </div>
 
       {/* Bottom Keyboard Shortcuts Hint */}

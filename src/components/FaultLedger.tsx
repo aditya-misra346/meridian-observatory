@@ -216,9 +216,15 @@ export function FaultLedger({
           </div>
         </div>
 
-        {/* Active Cable-Ship Dispatch Strip */}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="micro-label inline-flex items-center gap-1.5 mr-1">
+        {/* Active Cable-Ship Dispatch Strip (Single-row horizontal scroll on Mobile) */}
+        <div
+          className={
+            isMobile
+              ? 'flex items-center gap-2 overflow-x-auto flex-nowrap pb-1 meridian-scroll'
+              : 'flex flex-wrap items-center gap-2'
+          }
+        >
+          <span className="micro-label inline-flex items-center gap-1.5 mr-1 shrink-0">
             <Anchor size={11} style={{ color: 'var(--status-fault)' }} />
             ACTIVE FLEET
           </span>
@@ -227,8 +233,9 @@ export function FaultLedger({
               key={ev.id}
               type="button"
               onClick={() => onLocateFault(ev)}
-              className="inline-flex items-center gap-2 px-2 py-1 border text-left transition-colors hover:border-[var(--accent-signal-border)]"
+              className="inline-flex items-center gap-2 px-2 py-1 border text-left transition-colors hover:border-[var(--accent-signal-border)] shrink-0 whitespace-nowrap"
               style={{
+                minHeight: isMobile ? '36px' : undefined,
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-hairline)',
                 borderRadius: 'var(--radius-xs)',
@@ -252,70 +259,69 @@ export function FaultLedger({
           ))}
         </div>
 
-        {/* Chronological Incident Timeline Strip (Desktop/Tablet) */}
-        {!isMobile && (
-          <div
-            className="h-[44px] px-3 border flex items-center gap-3"
-            style={{
-              backgroundColor: 'var(--bg-canvas)',
-              borderColor: 'var(--border-hairline)',
-              borderRadius: 'var(--radius-xs)',
-            }}
-          >
-            <span className="micro-label shrink-0">MAY 2026</span>
-            <div className="relative flex-1 h-full flex items-center">
-              <div
-                className="w-full h-px"
-                style={{ backgroundColor: 'var(--border-strong)' }}
-                aria-hidden="true"
-              />
-              {timelinePoints.map(({ event, pct }) => {
-                const isSelected = selectedTimelineId === event.id;
-                const isActive = event.status !== 'REPAIRED';
-                return (
-                  <button
-                    key={event.id}
-                    type="button"
-                    onClick={() =>
-                      setSelectedTimelineId((prev) => (prev === event.id ? null : event.id))
-                    }
-                    title={`${event.dateUtc.slice(0, 10)} · ${event.cableName} (${event.cause})`}
-                    aria-label={`Filter to ${event.cableName} incident on ${event.dateUtc.slice(0, 10)}`}
-                    aria-pressed={isSelected}
-                    className="absolute -translate-x-1/2 w-5 h-5 flex items-center justify-center"
-                    style={{ left: `${pct}%` }}
-                  >
-                    <span
-                      className="block rounded-full transition-transform"
-                      style={{
-                        width: isSelected ? '10px' : '7px',
-                        height: isSelected ? '10px' : '7px',
-                        backgroundColor: isActive ? 'var(--status-fault)' : 'var(--status-active)',
-                        outline: isSelected ? '1px solid var(--text-primary)' : 'none',
-                        outlineOffset: '2px',
-                      }}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-            <span className="micro-label shrink-0">DEC 2026</span>
-            {selectedTimelineId && (
-              <button
-                type="button"
-                onClick={() => setSelectedTimelineId(null)}
-                className="mono-data text-[10px] px-1.5 py-0.5 border shrink-0"
-                style={{
-                  borderColor: 'var(--border-strong)',
-                  color: 'var(--text-secondary)',
-                  borderRadius: 'var(--radius-xs)',
-                }}
-              >
-                SHOW ALL
-              </button>
-            )}
+        {/* Chronological Incident Timeline Strip (Accessible on Desktop, Tablet & compact Mobile rail) */}
+        <div
+          className="px-3 border flex items-center gap-2.5"
+          style={{
+            height: isMobile ? '36px' : '44px',
+            backgroundColor: 'var(--bg-canvas)',
+            borderColor: 'var(--border-hairline)',
+            borderRadius: 'var(--radius-xs)',
+          }}
+        >
+          <span className="micro-label shrink-0">{isMobile ? 'MAY' : 'MAY 2026'}</span>
+          <div className="relative flex-1 h-full flex items-center">
+            <div
+              className="w-full h-px"
+              style={{ backgroundColor: 'var(--border-strong)' }}
+              aria-hidden="true"
+            />
+            {timelinePoints.map(({ event, pct }) => {
+              const isSelected = selectedTimelineId === event.id;
+              const isActive = event.status !== 'REPAIRED';
+              return (
+                <button
+                  key={event.id}
+                  type="button"
+                  onClick={() =>
+                    setSelectedTimelineId((prev) => (prev === event.id ? null : event.id))
+                  }
+                  title={`${event.dateUtc.slice(0, 10)} · ${event.cableName} (${event.cause})`}
+                  aria-label={`Filter to ${event.cableName} incident on ${event.dateUtc.slice(0, 10)}`}
+                  aria-pressed={isSelected}
+                  className="absolute -translate-x-1/2 w-6 h-6 flex items-center justify-center"
+                  style={{ left: `${pct}%` }}
+                >
+                  <span
+                    className="block rounded-full transition-transform"
+                    style={{
+                      width: isSelected ? '10px' : '7px',
+                      height: isSelected ? '10px' : '7px',
+                      backgroundColor: isActive ? 'var(--status-fault)' : 'var(--status-active)',
+                      outline: isSelected ? '1px solid var(--text-primary)' : 'none',
+                      outlineOffset: '2px',
+                    }}
+                  />
+                </button>
+              );
+            })}
           </div>
-        )}
+          <span className="micro-label shrink-0">{isMobile ? 'DEC' : 'DEC 2026'}</span>
+          {selectedTimelineId && (
+            <button
+              type="button"
+              onClick={() => setSelectedTimelineId(null)}
+              className="mono-data text-[10px] px-1.5 py-0.5 border shrink-0"
+              style={{
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-secondary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              ALL
+            </button>
+          )}
+        </div>
 
         {/* Segmented Cause Distribution Bar + Cause Filter Chips */}
         <div className="flex flex-col gap-2">
