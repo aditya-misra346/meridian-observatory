@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, Globe, HelpCircle, List } from 'lucide-react';
+import { Activity, AlertTriangle, Globe, Grid2X2, HelpCircle, List } from 'lucide-react';
 import type { AppView } from '../data/types';
 import type { Breakpoint } from '../hooks/useViewport';
 
@@ -22,9 +22,16 @@ const NAV_ITEMS: Array<{
   {
     id: 'simulator',
     label: 'Optical Path Simulator',
-    shortLabel: 'Simulator',
+    shortLabel: 'Sim',
     shortcut: '2',
     Icon: Activity,
+  },
+  {
+    id: 'matrix',
+    label: 'Global Latency Matrix',
+    shortLabel: 'Matrix',
+    shortcut: '4',
+    Icon: Grid2X2,
   },
   {
     id: 'ledger',
@@ -61,7 +68,7 @@ export function SideRail({
       >
         <nav
           aria-label="Primary mobile navigation"
-          className="w-full grid grid-cols-3"
+          className="w-full grid grid-cols-4"
         >
           {NAV_ITEMS.map(({ id, shortLabel, Icon }) => {
             const active = activeView === id;

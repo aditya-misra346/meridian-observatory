@@ -110,6 +110,7 @@ export function TopTelemetryBar({
               [
                 { id: 'atlas', label: 'ATLAS' },
                 { id: 'simulator', label: 'SIMULATOR' },
+                { id: 'matrix', label: 'MATRIX' },
                 { id: 'ledger', label: 'LEDGER' },
               ] as const
             ).map((tab) => {

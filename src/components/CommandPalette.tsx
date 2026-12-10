@@ -1,10 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, Cable, MapPin, Search } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  Cable,
+  Compass,
+  MapPin,
+  Search,
+  ShieldAlert,
+  Terminal,
+} from 'lucide-react';
 import { SUBSEA_CABLES } from '../data/cables';
+import { SUBSEA_CHOKEPOINTS } from '../data/chokepoints';
 import { FAULT_EVENTS } from '../data/faults';
 import { LANDING_STATIONS } from '../data/stations';
-import type { FaultEvent } from '../data/types';
-import { formatCoordinates } from '../engine/projection';
+import type { ChokepointId, FaultEvent } from '../data/types';
+import { formatCoordinates, parseCoordinateQuery } from '../engine/projection';
+
+export type PaletteActionId =
+  | 'toggle-3d'
+  | 'lens-capacity'
+  | 'open-matrix'
+  | 'toggle-measure'
+  | 'toggle-history'
+  | 'export-png';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -13,9 +31,39 @@ interface CommandPaletteProps {
   onSelectStation: (stationId: string) => void;
   onSelectFault: (fault: FaultEvent) => void;
   onSelectQuickRoute: (originId: string, destinationId: string) => void;
+  onSelectCoordinate: (lonLat: [number, number]) => void;
+  onSelectChokepoint: (chokepointId: ChokepointId) => void;
+  onExecuteAction: (action: PaletteActionId) => void;
 }
 
 type SearchEntry =
+  | {
+      kind: 'coord';
+      id: string;
+      lonLat: [number, number];
+      title: string;
+      subtitle: string;
+      meta: string;
+      searchText: string;
+    }
+  | {
+      kind: 'action';
+      id: string;
+      actionId: PaletteActionId;
+      title: string;
+      subtitle: string;
+      meta: string;
+      searchText: string;
+    }
+  | {
+      kind: 'chokepoint';
+      id: string;
+      chokepointId: ChokepointId;
+      title: string;
+      subtitle: string;
+      meta: string;
+      searchText: string;
+    }
   | {
       kind: 'route';
       id: string;
@@ -105,7 +153,76 @@ const FAULT_ENTRIES: SearchEntry[] = FAULT_EVENTS.map((f) => ({
   searchText: `${f.cableName} ${f.cause} ${f.status} ${f.vesselName ?? ''} ${f.impactSummary}`.toLowerCase(),
 }));
 
+const ACTION_ENTRIES: SearchEntry[] = [
+  {
+    kind: 'action',
+    id: 'act-3d',
+    actionId: 'toggle-3d',
+    title: 'Toggle 3D Orthographic Globe',
+    subtitle: 'Switch between 2D Natural Earth Atlas and 3D Globe',
+    meta: 'KEY G',
+    searchText: '> 3d globe orthographic projection switch map mode',
+  },
+  {
+    kind: 'action',
+    id: 'act-cap',
+    actionId: 'lens-capacity',
+    title: 'Toggle Capacity Heatmap Lens',
+    subtitle: 'Encode global cable trunks by logarithmic Tbps throughput',
+    meta: 'LENS',
+    searchText: '> capacity heatmap lens tbps throughput density',
+  },
+  {
+    kind: 'action',
+    id: 'act-matrix',
+    actionId: 'open-matrix',
+    title: 'Open Global Latency Matrix',
+    subtitle: 'All-pairs optical RTT table across global exchange hubs',
+    meta: 'KEY 4',
+    searchText: '> latency matrix table all pairs rtt hubs',
+  },
+  {
+    kind: 'action',
+    id: 'act-measure',
+    actionId: 'toggle-measure',
+    title: 'Launch Geodesic Measure Ruler',
+    subtitle: 'Measure arbitrary great-circle distance, bearing, and RTT',
+    meta: 'KEY M',
+    searchText: '> measure ruler geodesic distance bearing latency',
+  },
+  {
+    kind: 'action',
+    id: 'act-history',
+    actionId: 'toggle-history',
+    title: 'Toggle Backbone RFS History Scrubber',
+    subtitle: 'Scrub global subsea commissioning chronology 2016–2025',
+    meta: 'KEY T',
+    searchText: '> history timeline rfs chronology scrubber 2016 2025',
+  },
+  {
+    kind: 'action',
+    id: 'act-png',
+    actionId: 'export-png',
+    title: 'Export HiDPI Atlas PNG Snapshot',
+    subtitle: 'Download current 2D/3D canvas with MERIDIAN title block',
+    meta: 'EXPORT',
+    searchText: '> export png snapshot screenshot image download map',
+  },
+];
+
+const CHOKEPOINT_ENTRIES: SearchEntry[] = SUBSEA_CHOKEPOINTS.map((cp) => ({
+  kind: 'chokepoint',
+  id: cp.id,
+  chokepointId: cp.id,
+  title: `Stress Test: ${cp.name}`,
+  subtitle: `${cp.region} · ${formatCoordinates(cp.coordinates)}`,
+  meta: `R=${cp.radiusKm} km`,
+  searchText: `chokepoint stress test ${cp.name} ${cp.shortName} ${cp.region} ${cp.description}`.toLowerCase(),
+}));
+
 const ALL_ENTRIES: SearchEntry[] = [
+  ...ACTION_ENTRIES,
+  ...CHOKEPOINT_ENTRIES,
   ...CABLE_ENTRIES,
   ...STATION_ENTRIES,
   ...FAULT_ENTRIES,
@@ -113,13 +230,24 @@ const ALL_ENTRIES: SearchEntry[] = [
 ];
 
 const SECTION_LABELS: Record<SearchEntry['kind'], string> = {
+  coord: 'WGS84 COORDINATE FLY-TO',
+  action: 'OBSERVATORY COMMANDS',
+  chokepoint: 'STRATEGIC CHOKEPOINTS',
   route: 'QUICK SIMULATIONS',
   cable: 'SUBSEA CABLES',
   station: 'EXCHANGE HUBS & CLS',
   fault: 'FAULT EVENTS',
 };
 
-const SECTION_ORDER: SearchEntry['kind'][] = ['route', 'cable', 'station', 'fault'];
+const SECTION_ORDER: SearchEntry['kind'][] = [
+  'coord',
+  'action',
+  'chokepoint',
+  'route',
+  'cable',
+  'station',
+  'fault',
+];
 
 function fuzzyScore(text: string, query: string): number {
   if (!query) return 1;
@@ -149,6 +277,9 @@ export function CommandPalette({
   onSelectStation,
   onSelectFault,
   onSelectQuickRoute,
+  onSelectCoordinate,
+  onSelectChokepoint,
+  onExecuteAction,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -176,13 +307,30 @@ export function CommandPalette({
 
     if (!q) {
       matched = [
+        ...ACTION_ENTRIES.slice(0, 4),
         ...QUICK_ROUTES,
-        ...CABLE_ENTRIES.slice(0, 6),
-        ...STATION_ENTRIES.filter((s) => s.meta === 'EXCHANGE HUB').slice(0, 5),
-        ...FAULT_ENTRIES.slice(0, 3),
+        ...CHOKEPOINT_ENTRIES.slice(0, 2),
+        ...CABLE_ENTRIES.slice(0, 5),
+        ...STATION_ENTRIES.filter((s) => s.meta === 'EXCHANGE HUB').slice(0, 4),
+        ...FAULT_ENTRIES.slice(0, 2),
       ];
     } else {
+      const parsedCoord = parseCoordinateQuery(query);
       const scored: Array<{ entry: SearchEntry; score: number }> = [];
+      if (parsedCoord) {
+        scored.push({
+          entry: {
+            kind: 'coord',
+            id: `coord-${parsedCoord[0]}-${parsedCoord[1]}`,
+            lonLat: parsedCoord,
+            title: `Fly to ${formatCoordinates(parsedCoord)}`,
+            subtitle: 'Drop WGS84 reticle & center active 2D/3D projection',
+            meta: 'FLY TO',
+            searchText: q,
+          },
+          score: 1000,
+        });
+      }
       for (const entry of ALL_ENTRIES) {
         const s = fuzzyScore(entry.searchText, q);
         if (s > 0) scored.push({ entry, score: s });
@@ -270,7 +418,13 @@ export function CommandPalette({
   if (!isOpen) return null;
 
   const commitEntry = (entry: SearchEntry) => {
-    if (entry.kind === 'cable') {
+    if (entry.kind === 'coord') {
+      onSelectCoordinate(entry.lonLat);
+    } else if (entry.kind === 'action') {
+      onExecuteAction(entry.actionId);
+    } else if (entry.kind === 'chokepoint') {
+      onSelectChokepoint(entry.chokepointId);
+    } else if (entry.kind === 'cable') {
       onSelectCable(entry.id);
     } else if (entry.kind === 'station') {
       onSelectStation(entry.id);
@@ -392,7 +546,13 @@ export function CommandPalette({
                       }}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        {entry.kind === 'cable' ? (
+                        {entry.kind === 'coord' ? (
+                          <Compass size={14} style={{ color: 'var(--accent-signal)' }} className="shrink-0" />
+                        ) : entry.kind === 'action' ? (
+                          <Terminal size={14} style={{ color: 'var(--accent-signal)' }} className="shrink-0" />
+                        ) : entry.kind === 'chokepoint' ? (
+                          <ShieldAlert size={14} style={{ color: 'var(--status-fault)' }} className="shrink-0" />
+                        ) : entry.kind === 'cable' ? (
                           <Cable size={14} style={{ color: 'var(--accent-signal)' }} className="shrink-0" />
                         ) : entry.kind === 'station' ? (
                           <MapPin size={14} style={{ color: 'var(--text-secondary)' }} className="shrink-0" />

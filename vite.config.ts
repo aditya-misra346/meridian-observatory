@@ -10,6 +10,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-dom/client'],
           'geo-engine': ['d3-geo', 'topojson-client'],
           'atlas-110m': ['world-atlas/land-110m.json'],
         },
