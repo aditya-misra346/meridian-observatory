@@ -3,7 +3,7 @@ import { geoCircle, geoGraticule, geoPath, type GeoPermissibleObjects } from 'd3
 import { feature } from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
 import land110mRaw from 'world-atlas/land-110m.json';
-import { Crosshair, Layers, Minus, Plus } from 'lucide-react';
+import { Clock, Crosshair, Layers, Minus, Plus, Ruler, X } from 'lucide-react';
 import {
   SUBSEA_CABLES,
   CABLE_BY_ID,
@@ -20,27 +20,41 @@ import type {
   ChokepointId,
   DossierSelection,
   FaultEvent,
+  MapMode,
+  PingRunSpec,
 } from '../data/types';
 import type { OpticalPathResult } from '../engine/opticalPhysics';
 import { buildNightHemisphereGeo } from '../engine/solar';
 import {
+  GLOBE_MAX_ZOOM,
+  GLOBE_MIN_ZOOM,
+  INITIAL_GLOBE,
   INITIAL_TRANSFORM,
   MAX_ZOOM,
   MIN_ZOOM,
   buildGeodesicChains,
+  buildGeodesicMeasurement,
+  clampGlobeLat,
+  clampGlobeZoom,
   clampTransform,
   computeBoundsTransform,
   computeFlyToTransform,
+  computeGeoCentroid,
   computeScaleBar,
   createBaseProjection,
+  createOrthographicProjection,
   formatCoordinates,
   interpolateAlongRoute,
   interpolateCoordAtDistanceKm,
+  isPointVisibleOnGlobe,
+  normalizeLon,
   projectChainsToScreen,
   projectToScreen,
   screenToGeo,
   zoomAtPoint,
   type CameraTransform,
+  type GeodesicMeasurement,
+  type GlobeState,
   type ScaleBarSpec,
 } from '../engine/projection';
 import {
@@ -63,21 +77,30 @@ export interface CameraTargetRequest {
 }
 
 interface SubseaCanvasProps {
+  mapMode: MapMode;
+  onMapModeChange: (mode: MapMode) => void;
   selection: DossierSelection;
   compareCableId: string | null;
+  externalHoveredCableId: string | null;
   onSelect: (selection: DossierSelection) => void;
   atlasFilter: AtlasFilter;
   onFilterChange: (filter: AtlasFilter) => void;
+  timelineYear: number | null;
+  timelineOpen: boolean;
+  onToggleTimeline: () => void;
+  measureActive: boolean;
+  onToggleMeasure: () => void;
   simulatedPath: OpticalPathResult | null;
   failoverBaselinePath: OpticalPathResult | null;
   activeChokepointId: ChokepointId | null;
-  pingElapsedMs: number | null;
+  pingRun: PingRunSpec | null;
   focusedFault: FaultEvent | null;
   onSelectFaultPin: (fault: FaultEvent) => void;
   onClearFaultFocus: () => void;
   cameraRequest: CameraTargetRequest | null;
   centerLon: number;
-  onCenterLonChange: (lon: number) => void;
+  manualCenterSeq: number;
+  onManualCenterLon: (lon: number) => void;
   layersToggleSeq: number;
   scrubDistanceKm: number | null;
   rightInsetPx: number;
@@ -183,21 +206,30 @@ const MINIMAP_W = 144;
 const MINIMAP_H = 74;
 
 export function SubseaCanvas({
+  mapMode,
+  onMapModeChange,
   selection,
   compareCableId,
+  externalHoveredCableId,
   onSelect,
   atlasFilter,
   onFilterChange,
+  timelineYear,
+  timelineOpen,
+  onToggleTimeline,
+  measureActive,
+  onToggleMeasure,
   simulatedPath,
   failoverBaselinePath,
   activeChokepointId,
-  pingElapsedMs,
+  pingRun,
   focusedFault,
   onSelectFaultPin,
   onClearFaultFocus,
   cameraRequest,
   centerLon,
-  onCenterLonChange,
+  manualCenterSeq,
+  onManualCenterLon,
   layersToggleSeq,
   scrubDistanceKm,
   rightInsetPx,
@@ -209,8 +241,9 @@ export function SubseaCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const miniMapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const layersPopoverRef = useRef<HTMLDivElement | null>(null);
+  const coordsTextRef = useRef<HTMLSpanElement | null>(null);
 
-  // 3-Tier Offscreen Canvases (Tier 0: Geography, Tier 1: Inactive Cable Network)
+  // 3-Tier Offscreen Canvases
   const geoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const networkCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const geoCacheKeyRef = useRef<string>('');
@@ -220,12 +253,14 @@ export function SubseaCanvas({
     width: 1200,
     height: 760,
   });
-  const [zoomReadout, setZoomReadout] = useState(1.0);
+  const [dpr, setDpr] = useState<number>(() =>
+    typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1
+  );
+  const [zoomVal, setZoomVal] = useState(1.0);
   const [scaleBar, setScaleBar] = useState<ScaleBarSpec>({
     widthPx: 64,
     labelKm: '2,000 km',
   });
-  const [cursorCoords, setCursorCoords] = useState<[number, number] | null>(null);
   const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
   const [land50mGeo, setLand50mGeo] = useState<GeoPermissibleObjects | null>(null);
   const [layersOpen, setLayersOpen] = useState(false);
@@ -239,7 +274,45 @@ export function SubseaCanvas({
     crosshair: true,
   });
 
-  // Update solar terminator polygon once per minute
+  // Geodesic Measure Ruler State
+  const [measurePoints, setMeasurePoints] = useState<
+    { a: [number, number] | null; b: [number, number] | null }
+  >({ a: null, b: null });
+
+  const measurement = useMemo<GeodesicMeasurement | null>(() => {
+    if (!measurePoints.a || !measurePoints.b) return null;
+    return buildGeodesicMeasurement(measurePoints.a, measurePoints.b);
+  }, [measurePoints]);
+
+  // Clear measurement points when exiting measure mode
+  useEffect(() => {
+    if (!measureActive) {
+      setMeasurePoints({ a: null, b: null });
+    }
+  }, [measureActive]);
+
+  // Dynamic Display DPR Listener (Retina <-> External Monitor docking)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let mq: MediaQueryList | null = null;
+    const listen = () => {
+      const currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+      setDpr(currentDpr);
+      mq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      mq.addEventListener('change', handleDprChange, { once: true });
+    };
+    const handleDprChange = () => {
+      geoCacheKeyRef.current = '';
+      networkCacheKeyRef.current = '';
+      listen();
+    };
+    listen();
+    return () => {
+      mq?.removeEventListener('change', handleDprChange);
+    };
+  }, []);
+
+  // Update solar terminator once per minute
   useEffect(() => {
     const id = window.setInterval(() => {
       setTerminatorBucket(Math.floor(Date.now() / 60000));
@@ -252,7 +325,6 @@ export function SubseaCanvas({
     [terminatorBucket]
   );
 
-  // Toggle layers popover when `L` keyboard shortcut increments layersToggleSeq
   const lastLayersSeqRef = useRef(layersToggleSeq);
   useEffect(() => {
     if (layersToggleSeq !== lastLayersSeqRef.current) {
@@ -261,7 +333,6 @@ export function SubseaCanvas({
     }
   }, [layersToggleSeq]);
 
-  // Outside pointer-down and Escape dismissal for LAYERS popover
   useEffect(() => {
     if (!layersOpen) return;
     const handlePointerDownOutside = (e: PointerEvent) => {
@@ -284,15 +355,25 @@ export function SubseaCanvas({
     };
   }, [layersOpen]);
 
-  // Camera, gesture, inertia & hit-test refs
+  // Camera state refs for both 2D Flat Atlas and 3D Orthographic Globe
   const transformRef = useRef<CameraTransform>(INITIAL_TRANSFORM);
+  const globeRef = useRef<GlobeState>({ ...INITIAL_GLOBE });
   const lastHandledCameraReqIdRef = useRef<number>(0);
-  const flyTargetRef = useRef<{
+  const lastManualCenterSeqRef = useRef<number>(manualCenterSeq);
+
+  const fly2dRef = useRef<{
     start: CameraTransform;
     end: CameraTransform;
     startTime: number;
     durationMs: number;
   } | null>(null);
+  const fly3dRef = useRef<{
+    start: GlobeState;
+    end: GlobeState;
+    startTime: number;
+    durationMs: number;
+  } | null>(null);
+
   const velocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
   const isInteractingRef = useRef(false);
   const miniMapDraggingRef = useRef(false);
@@ -342,7 +423,7 @@ export function SubseaCanvas({
   const rafIdRef = useRef<number | null>(null);
   const loading50mRef = useRef(false);
 
-  const projection = useMemo(
+  const flatProjection = useMemo(
     () => createBaseProjection(size.width, size.height, centerLon),
     [size.width, size.height, centerLon]
   );
@@ -351,6 +432,14 @@ export function SubseaCanvas({
     () => createBaseProjection(MINIMAP_W, MINIMAP_H, centerLon),
     [centerLon]
   );
+
+  // Active projection getter for current 2D or 3D frame
+  const getActiveProjection = useCallback(() => {
+    if (mapMode === '3d') {
+      return createOrthographicProjection(size.width, size.height, globeRef.current, rightInsetPx);
+    }
+    return flatProjection;
+  }, [mapMode, size.width, size.height, rightInsetPx, flatProjection]);
 
   const simulatedChains = useMemo(() => {
     if (!simulatedPath) return [];
@@ -398,7 +487,6 @@ export function SubseaCanvas({
     return interpolateCoordAtDistanceKm(cable.waypoints, scrubDistanceKm, cable.lengthKm);
   }, [scrubDistanceKm, selection]);
 
-  // Fetch immutable static 50m TopoJSON on demand at zoom >= 2.0x
   const maybeLoad50mLand = useCallback(
     (k: number) => {
       if (k >= 2.0 && !land50mGeo && !loading50mRef.current) {
@@ -424,34 +512,42 @@ export function SubseaCanvas({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
-        setSize({
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        });
+        setSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
       }
     };
-
     updateSize();
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
+  const syncHudScale = useCallback(() => {
+    if (mapMode === '3d') {
+      const g = globeRef.current;
+      setZoomVal(g.zoom);
+      const ortho = createOrthographicProjection(size.width, size.height, g, rightInsetPx);
+      setScaleBar(computeScaleBar(ortho, INITIAL_TRANSFORM, size.width, size.height, rightInsetPx));
+    } else {
+      const t = transformRef.current;
+      setZoomVal(t.k);
+      setScaleBar(computeScaleBar(flatProjection, t, size.width, size.height, rightInsetPx));
+    }
+  }, [mapMode, flatProjection, size.width, size.height, rightInsetPx]);
+
   useEffect(() => {
     transformRef.current = clampTransform(transformRef.current, size.width, size.height);
-    setScaleBar(computeScaleBar(projection, transformRef.current, size.width, size.height));
-  }, [size.width, size.height, projection]);
+    syncHudScale();
+  }, [size.width, size.height, flatProjection, mapMode, syncHudScale]);
 
   const hasAnimatedOverlay = Boolean(
     !prefersReducedMotion &&
       (selection?.type === 'cable' ||
         simulatedPath !== null ||
         focusedFault !== null ||
-        pingElapsedMs !== null)
+        pingRun !== null)
   );
 
   const renderFrameRef = useRef<(timestamp: number) => void>(() => {});
@@ -464,20 +560,28 @@ export function SubseaCanvas({
     });
   }, []);
 
-  const syncHudScale = useCallback(() => {
-    const t = transformRef.current;
-    setZoomReadout(Number(t.k.toFixed(1)));
-    setScaleBar(computeScaleBar(projection, t, size.width, size.height));
-  }, [projection, size.width, size.height]);
+  // Reset camera cleanly when user manually toggles 0° ATL <-> 180° PAC (Fix Bug #5)
+  useEffect(() => {
+    if (manualCenterSeq === lastManualCenterSeqRef.current) return;
+    lastManualCenterSeqRef.current = manualCenterSeq;
+    fly2dRef.current = null;
+    velocityRef.current = { vx: 0, vy: 0 };
+    if (mapMode === '3d') {
+      globeRef.current = { lon: centerLon, lat: 15, zoom: 1.0 };
+    } else {
+      transformRef.current = INITIAL_TRANSFORM;
+    }
+    syncHudScale();
+    requestDraw();
+  }, [manualCenterSeq, centerLon, mapMode, syncHudScale, requestDraw]);
 
-  // Draw High-Zoom Spatial Mini-Map Inset (Desktop/Laptop when zoom >= 2.2x)
+  // Draw Spatial Mini-Map Inset (2D mode when zoom >= 2.2x)
   const drawMiniMap = useCallback(() => {
     const mini = miniMapCanvasRef.current;
     if (!mini) return;
     const ctx = mini.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const tw = Math.round(MINIMAP_W * dpr);
     const th = Math.round(MINIMAP_H * dpr);
     if (mini.width !== tw || mini.height !== th) {
@@ -499,7 +603,6 @@ export function SubseaCanvas({
     ctx.lineWidth = 0.6;
     ctx.stroke();
 
-    // Highlight active cable or simulated route in mini-map
     const miniTransform: CameraTransform = { k: 1, tx: 0, ty: 0 };
     if (simulatedChains.length > 0) {
       const sc = projectChainsToScreen(miniMapProjection, miniTransform, simulatedChains, MINIMAP_W, 2);
@@ -518,7 +621,6 @@ export function SubseaCanvas({
       }
     }
 
-    // Current viewport rectangle mapped onto mini-map
     const t = transformRef.current;
     const visW = Math.max(size.width - rightInsetPx, 100);
     const vx0 = ((0 - t.tx) / t.k / size.width) * MINIMAP_W;
@@ -533,9 +635,18 @@ export function SubseaCanvas({
     ctx.strokeRect(vx0 + 0.5, vy0 + 0.5, Math.max(4, vw - 1), Math.max(4, vh - 1));
 
     ctx.restore();
-  }, [miniMapProjection, simulatedChains, selection, size.width, size.height, rightInsetPx]);
+  }, [dpr, miniMapProjection, simulatedChains, selection, size.width, size.height, rightInsetPx]);
 
-  // Main 3-Tier Canvas Draw Loop
+  const showMiniMap = mapMode === '2d' && !isMobile && !isTablet && zoomVal >= 2.2;
+
+  // Fix Bug #4: Paint mini-map instantaneously on mount as soon as zoom crosses 2.2x
+  useEffect(() => {
+    if (showMiniMap) {
+      drawMiniMap();
+    }
+  }, [showMiniMap, drawMiniMap]);
+
+  // Main Dual-Projection 3-Tier Canvas Draw Loop
   useEffect(() => {
     const drawFrame = (timestamp: number) => {
       const canvas = canvasRef.current;
@@ -543,51 +654,89 @@ export function SubseaCanvas({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // 1. Advance fly-to camera or pan inertia
+      // 1. Advance fly-to animation or pan/rotation inertia
       let animatingCamera = false;
-      const fly = flyTargetRef.current;
-      if (fly) {
-        const rawT = Math.min(1, (timestamp - fly.startTime) / fly.durationMs);
-        const ease = 1 - Math.pow(1 - rawT, 4);
-        transformRef.current = clampTransform(
-          {
-            k: fly.start.k + (fly.end.k - fly.start.k) * ease,
-            tx: fly.start.tx + (fly.end.tx - fly.start.tx) * ease,
-            ty: fly.start.ty + (fly.end.ty - fly.start.ty) * ease,
-          },
-          size.width,
-          size.height
-        );
-        maybeLoad50mLand(transformRef.current.k);
-        if (rawT < 1) {
+      if (mapMode === '3d') {
+        const fly = fly3dRef.current;
+        if (fly) {
+          const rawT = Math.min(1, (timestamp - fly.startTime) / fly.durationMs);
+          const ease = 1 - Math.pow(1 - rawT, 4);
+          let dLon = fly.end.lon - fly.start.lon;
+          if (dLon > 180) dLon -= 360;
+          if (dLon < -180) dLon += 360;
+          globeRef.current = {
+            lon: normalizeLon(fly.start.lon + dLon * ease),
+            lat: clampGlobeLat(fly.start.lat + (fly.end.lat - fly.start.lat) * ease),
+            zoom: clampGlobeZoom(fly.start.zoom + (fly.end.zoom - fly.start.zoom) * ease),
+          };
+          maybeLoad50mLand(globeRef.current.zoom);
+          if (rawT < 1) {
+            animatingCamera = true;
+          } else {
+            fly3dRef.current = null;
+            syncHudScale();
+          }
+        } else if (
+          !prefersReducedMotion &&
+          !isInteractingRef.current &&
+          (Math.abs(velocityRef.current.vx) > 0.04 || Math.abs(velocityRef.current.vy) > 0.04)
+        ) {
+          globeRef.current = {
+            lon: normalizeLon(globeRef.current.lon + velocityRef.current.vx),
+            lat: clampGlobeLat(globeRef.current.lat + velocityRef.current.vy),
+            zoom: globeRef.current.zoom,
+          };
+          velocityRef.current.vx *= 0.9;
+          velocityRef.current.vy *= 0.9;
           animatingCamera = true;
         } else {
-          flyTargetRef.current = null;
-          syncHudScale();
+          velocityRef.current.vx = 0;
+          velocityRef.current.vy = 0;
         }
-      } else if (
-        !prefersReducedMotion &&
-        !isInteractingRef.current &&
-        (Math.abs(velocityRef.current.vx) > 0.15 || Math.abs(velocityRef.current.vy) > 0.15)
-      ) {
-        transformRef.current = clampTransform(
-          {
-            k: transformRef.current.k,
-            tx: transformRef.current.tx + velocityRef.current.vx,
-            ty: transformRef.current.ty + velocityRef.current.vy,
-          },
-          size.width,
-          size.height
-        );
-        velocityRef.current.vx *= 0.9;
-        velocityRef.current.vy *= 0.9;
-        animatingCamera = true;
       } else {
-        velocityRef.current.vx = 0;
-        velocityRef.current.vy = 0;
+        const fly = fly2dRef.current;
+        if (fly) {
+          const rawT = Math.min(1, (timestamp - fly.startTime) / fly.durationMs);
+          const ease = 1 - Math.pow(1 - rawT, 4);
+          transformRef.current = clampTransform(
+            {
+              k: fly.start.k + (fly.end.k - fly.start.k) * ease,
+              tx: fly.start.tx + (fly.end.tx - fly.start.tx) * ease,
+              ty: fly.start.ty + (fly.end.ty - fly.start.ty) * ease,
+            },
+            size.width,
+            size.height
+          );
+          maybeLoad50mLand(transformRef.current.k);
+          if (rawT < 1) {
+            animatingCamera = true;
+          } else {
+            fly2dRef.current = null;
+            syncHudScale();
+          }
+        } else if (
+          !prefersReducedMotion &&
+          !isInteractingRef.current &&
+          (Math.abs(velocityRef.current.vx) > 0.15 || Math.abs(velocityRef.current.vy) > 0.15)
+        ) {
+          transformRef.current = clampTransform(
+            {
+              k: transformRef.current.k,
+              tx: transformRef.current.tx + velocityRef.current.vx,
+              ty: transformRef.current.ty + velocityRef.current.vy,
+            },
+            size.width,
+            size.height
+          );
+          velocityRef.current.vx *= 0.9;
+          velocityRef.current.vy *= 0.9;
+          animatingCamera = true;
+        } else {
+          velocityRef.current.vx = 0;
+          velocityRef.current.vy = 0;
+        }
       }
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const targetW = Math.round(size.width * dpr);
       const targetH = Math.round(size.height * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -595,25 +744,49 @@ export function SubseaCanvas({
         canvas.height = targetH;
       }
 
-      const t = transformRef.current;
+      const is3D = mapMode === '3d';
+      const activeProj = is3D
+        ? createOrthographicProjection(size.width, size.height, globeRef.current, rightInsetPx)
+        : flatProjection;
+      const activeTransform: CameraTransform = is3D ? INITIAL_TRANSFORM : transformRef.current;
+      const globeCenter: [number, number] | null = is3D
+        ? [globeRef.current.lon, globeRef.current.lat]
+        : null;
+      const activeZoom = is3D ? globeRef.current.zoom : transformRef.current.k;
       const stride = isMobile && isInteractingRef.current ? 2 : 1;
-      const use50m = t.k >= 2.0 && land50mGeo !== null;
+      const use50m = activeZoom >= 2.0 && land50mGeo !== null;
+
       const selectedCableId = selection?.type === 'cable' ? selection.id : null;
       const selectedStationId = selection?.type === 'station' ? selection.id : null;
 
-      // === TIER 0: GEOGRAPHY OFFSCREEN CACHE (Ocean, Graticule, Terminator, Tectonics, Land) ===
-      const geoKey = [
-        targetW,
-        targetH,
-        t.k.toFixed(4),
-        t.tx.toFixed(2),
-        t.ty.toFixed(2),
-        centerLon,
-        use50m ? '50m' : '110m',
-        layers.graticule ? 1 : 0,
-        layers.tectonics ? 1 : 0,
-        layers.terminator ? terminatorBucket : 0,
-      ].join('|');
+      // === TIER 0: GEOGRAPHY OFFSCREEN CACHE ===
+      const geoKey = is3D
+        ? [
+            '3d',
+            targetW,
+            targetH,
+            rightInsetPx,
+            globeRef.current.lon.toFixed(3),
+            globeRef.current.lat.toFixed(3),
+            globeRef.current.zoom.toFixed(4),
+            use50m ? '50m' : '110m',
+            layers.graticule ? 1 : 0,
+            layers.tectonics ? 1 : 0,
+            layers.terminator ? terminatorBucket : 0,
+          ].join('|')
+        : [
+            '2d',
+            targetW,
+            targetH,
+            activeTransform.k.toFixed(4),
+            activeTransform.tx.toFixed(2),
+            activeTransform.ty.toFixed(2),
+            centerLon,
+            use50m ? '50m' : '110m',
+            layers.graticule ? 1 : 0,
+            layers.tectonics ? 1 : 0,
+            layers.terminator ? terminatorBucket : 0,
+          ].join('|');
 
       let geoRebuilt = false;
       if (geoCacheKeyRef.current !== geoKey) {
@@ -631,43 +804,53 @@ export function SubseaCanvas({
           gctx.save();
           gctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-          // Ocean floor
+          // Void / Ocean floor
           gctx.fillStyle = '#09090B';
           gctx.fillRect(0, 0, size.width, size.height);
 
           gctx.save();
-          gctx.translate(t.tx, t.ty);
-          gctx.scale(t.k, t.k);
+          if (!is3D) {
+            gctx.translate(activeTransform.tx, activeTransform.ty);
+            gctx.scale(activeTransform.k, activeTransform.k);
+          }
 
-          const pathGen = geoPath(projection, gctx);
+          const pathGen = geoPath(activeProj, gctx);
+          const invK = is3D ? 1 : 1 / activeTransform.k;
 
-          // Sphere outline
+          // Sphere surface + planetary limb
           gctx.beginPath();
           pathGen({ type: 'Sphere' });
-          gctx.strokeStyle = '#18181F';
-          gctx.lineWidth = 1 / t.k;
+          if (is3D) {
+            gctx.fillStyle = '#0C0C10';
+            gctx.fill();
+            gctx.strokeStyle = '#262632';
+            gctx.lineWidth = 1.25;
+          } else {
+            gctx.strokeStyle = '#18181F';
+            gctx.lineWidth = invK;
+          }
           gctx.stroke();
 
           // 15° Graticule
           if (layers.graticule) {
             gctx.beginPath();
             pathGen(GRATICULE_15);
-            gctx.strokeStyle = '#131318';
-            gctx.lineWidth = 1 / t.k;
+            gctx.strokeStyle = is3D ? '#15151C' : '#131318';
+            gctx.lineWidth = invK;
             gctx.stroke();
           }
 
-          // Landmasses
+          // Landmasses (110m -> 50m LOD)
           const activeLand = use50m && land50mGeo ? land50mGeo : LAND_110M_GEO;
           gctx.beginPath();
           pathGen(activeLand);
           gctx.fillStyle = '#111114';
           gctx.fill();
           gctx.strokeStyle = '#222228';
-          gctx.lineWidth = 1 / t.k;
+          gctx.lineWidth = invK;
           gctx.stroke();
 
-          // Real-Time Solar Terminator (clipped cleanly inside Sphere)
+          // Real-Time Solar Terminator
           if (layers.terminator) {
             gctx.save();
             gctx.beginPath();
@@ -679,7 +862,7 @@ export function SubseaCanvas({
             gctx.fillStyle = 'rgba(4, 4, 7, 0.34)';
             gctx.fill();
             gctx.strokeStyle = '#1D1D27';
-            gctx.lineWidth = 1 / t.k;
+            gctx.lineWidth = invK;
             gctx.stroke();
             gctx.restore();
           }
@@ -689,14 +872,21 @@ export function SubseaCanvas({
           // Tectonic Ridges & Trenches
           if (layers.tectonics) {
             gctx.save();
-            gctx.strokeStyle = '#1A1A24';
+            gctx.strokeStyle = '#1B1B26';
             gctx.lineWidth = 1;
             gctx.setLineDash([3, 4]);
             for (const entry of TECTONIC_CHAINS) {
-              const sc = projectChainsToScreen(projection, t, entry.chains, size.width, stride);
+              const sc = projectChainsToScreen(
+                activeProj,
+                activeTransform,
+                entry.chains,
+                size.width,
+                stride,
+                globeCenter
+              );
               drawPolylineChains(gctx, sc);
               gctx.stroke();
-              if (t.k >= 2.0 && sc[0]) {
+              if (activeZoom >= 2.0 && sc[0]) {
                 const midPt = sc[0][Math.floor(sc[0].length / 2)];
                 if (
                   midPt &&
@@ -718,10 +908,13 @@ export function SubseaCanvas({
           gctx.restore();
         }
 
-        // Update cached station & fault projected coordinates on camera/projection change
+        // Update cached station & fault projected coordinates
         const nextStations: ProjectedStationNode[] = [];
         for (const station of LANDING_STATIONS) {
-          const pt = projectToScreen(projection, t, station.coordinates);
+          if (globeCenter && !isPointVisibleOnGlobe(station.coordinates, globeCenter)) {
+            continue;
+          }
+          const pt = projectToScreen(activeProj, activeTransform, station.coordinates);
           if (!pt) continue;
           if (pt[0] < -20 || pt[0] > size.width + 20 || pt[1] < -20 || pt[1] > size.height + 20) {
             continue;
@@ -737,7 +930,10 @@ export function SubseaCanvas({
 
         const nextFaults: ProjectedFaultNode[] = [];
         for (const flt of ACTIVE_FAULTS) {
-          const pt = projectToScreen(projection, t, flt.coordinates);
+          if (globeCenter && !isPointVisibleOnGlobe(flt.coordinates, globeCenter)) {
+            continue;
+          }
+          const pt = projectToScreen(activeProj, activeTransform, flt.coordinates);
           if (!pt) continue;
           if (pt[0] < -20 || pt[0] > size.width + 20 || pt[1] < -20 || pt[1] > size.height + 20) {
             continue;
@@ -747,11 +943,12 @@ export function SubseaCanvas({
         projectedFaultsRef.current = nextFaults;
       }
 
-      // === TIER 1: INACTIVE CABLE NETWORK CACHE (Zero geography redraw when selecting cables) ===
+      // === TIER 1: INACTIVE CABLE NETWORK CACHE ===
       const networkKey = [
         geoKey,
         stride,
         atlasFilter,
+        timelineYear ?? 'all',
         selectedStationId ?? '',
         simulatedPath ? `${simulatedPath.originId}:${simulatedPath.destinationId}` : '',
       ].join('||');
@@ -785,12 +982,31 @@ export function SubseaCanvas({
           for (const cable of visibleCables) {
             const rawChains = CABLE_CHAINS.get(cable.id);
             if (!rawChains) continue;
-            const screenChains = projectChainsToScreen(projection, t, rawChains, size.width, stride);
+            const screenChains = projectChainsToScreen(
+              activeProj,
+              activeTransform,
+              rawChains,
+              size.width,
+              stride,
+              globeCenter
+            );
             screenMap.set(cable.id, screenChains);
             nextProjectedCables.push(buildProjectedCableGeometry(cable.id, screenChains));
 
+            if (screenChains.length === 0) continue;
+
+            const isFutureInTimeline = timelineYear !== null && cable.rfsYear > timelineYear;
+            const isNewInTimeline = timelineYear !== null && cable.rfsYear === timelineYear;
+
             drawPolylineChains(nctx, screenChains);
-            if (stationConnectedSet.has(cable.id)) {
+            if (isFutureInTimeline) {
+              nctx.strokeStyle = 'rgba(88, 88, 102, 0.14)';
+              nctx.lineWidth = 1;
+              nctx.setLineDash([2, 4]);
+            } else if (isNewInTimeline) {
+              nctx.strokeStyle = '#FF5500';
+              nctx.lineWidth = 2.0;
+            } else if (stationConnectedSet.has(cable.id)) {
               nctx.strokeStyle = 'rgba(255, 85, 0, 0.72)';
               nctx.lineWidth = 1.85;
             } else if (simulatedCableSet.has(cable.id)) {
@@ -830,7 +1046,7 @@ export function SubseaCanvas({
         ctx.fillRect(0, 0, size.width, size.height);
       }
 
-      // Desktop Instrument Crosshair
+      // Desktop Cursor Crosshair
       if (!isMobile && layers.crosshair && pointerScreenRef.current && !dragStateRef.current.active) {
         const { x: cx, y: cy } = pointerScreenRef.current;
         ctx.strokeStyle = 'rgba(242, 242, 245, 0.045)';
@@ -846,26 +1062,29 @@ export function SubseaCanvas({
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      // Chokepoint Outage Hazard Circle Overlay
+      // Chokepoint Hazard Circle Overlay
       if (chokepointCircleGeo && activeChokepointId) {
         const cp = CHOKEPOINT_BY_ID.get(activeChokepointId);
         ctx.save();
-        ctx.translate(t.tx, t.ty);
-        ctx.scale(t.k, t.k);
-        const cpPath = geoPath(projection, ctx);
+        if (!is3D) {
+          ctx.translate(activeTransform.tx, activeTransform.ty);
+          ctx.scale(activeTransform.k, activeTransform.k);
+        }
+        const cpPath = geoPath(activeProj, ctx);
+        const invK = is3D ? 1 : 1 / activeTransform.k;
         ctx.beginPath();
         cpPath(chokepointCircleGeo);
         ctx.fillStyle = 'rgba(239, 68, 68, 0.10)';
         ctx.fill();
         ctx.strokeStyle = '#EF4444';
-        ctx.lineWidth = 1.25 / t.k;
-        ctx.setLineDash([4 / t.k, 3 / t.k]);
+        ctx.lineWidth = 1.25 * invK;
+        ctx.setLineDash([4 * invK, 3 * invK]);
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.restore();
 
-        if (cp) {
-          const cpPt = projectToScreen(projection, t, cp.coordinates);
+        if (cp && (!globeCenter || isPointVisibleOnGlobe(cp.coordinates, globeCenter))) {
+          const cpPt = projectToScreen(activeProj, activeTransform, cp.coordinates);
           if (cpPt) {
             const tag = `OUTAGE ZONE // ${cp.shortName}`;
             ctx.font = '500 9.5px "JetBrains Mono Variable", "JetBrains Mono", monospace';
@@ -884,35 +1103,62 @@ export function SubseaCanvas({
         }
       }
 
-      // Hovered Cable
+      // Hovered Cable (canvas pointer hover OR SystemDirectory row hover)
+      const activeHoverCableId = externalHoveredCableId ?? hoveredCableRef.current;
       if (
-        hoveredCableRef.current &&
-        hoveredCableRef.current !== selectedCableId &&
-        hoveredCableRef.current !== compareCableId
+        activeHoverCableId &&
+        activeHoverCableId !== selectedCableId &&
+        activeHoverCableId !== compareCableId
       ) {
-        const hoverChains = cableScreenChainsMapRef.current.get(hoveredCableRef.current);
-        if (hoverChains) {
+        const hoverChains =
+          cableScreenChainsMapRef.current.get(activeHoverCableId) ??
+          projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            CABLE_CHAINS.get(activeHoverCableId) ?? [],
+            size.width,
+            stride,
+            globeCenter
+          );
+        if (hoverChains.length > 0) {
           drawPolylineChains(ctx, hoverChains);
-          ctx.strokeStyle = '#6E6E80';
-          ctx.lineWidth = 1.9;
+          ctx.strokeStyle = externalHoveredCableId ? '#FF7733' : '#6E6E80';
+          ctx.lineWidth = externalHoveredCableId ? 2.1 : 1.9;
           ctx.stroke();
         }
       }
 
-      // Side-by-Side Comparison Cable B (#F2F2F5 crisp 2px)
+      // Comparison Cable B (#F2F2F5 crisp 2px — ALWAYS projected even if filtered out)
       if (compareCableId) {
-        const cmpChains = cableScreenChainsMapRef.current.get(compareCableId);
-        if (cmpChains && cmpChains.length > 0) {
-          drawPolylineChains(ctx, cmpChains);
-          ctx.strokeStyle = '#F2F2F5';
-          ctx.lineWidth = 2.0;
-          ctx.stroke();
+        const rawCmp = CABLE_CHAINS.get(compareCableId);
+        if (rawCmp) {
+          const cmpChains = projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            rawCmp,
+            size.width,
+            stride,
+            globeCenter
+          );
+          if (cmpChains.length > 0) {
+            drawPolylineChains(ctx, cmpChains);
+            ctx.strokeStyle = '#F2F2F5';
+            ctx.lineWidth = 2.0;
+            ctx.stroke();
+          }
         }
       }
 
-      // Simulated Optical Path + Geodesic Reference + Failover Comparison + PING TRACE Photon Race
+      // Simulated Optical Path + Geodesic Reference + Failover Comparison + Zero-Re-Render PING TRACE
       if (simulatedPath) {
-        const gcScreen = projectChainsToScreen(projection, t, greatCircleChains, size.width, 1);
+        const gcScreen = projectChainsToScreen(
+          activeProj,
+          activeTransform,
+          greatCircleChains,
+          size.width,
+          1,
+          globeCenter
+        );
         if (gcScreen.length > 0) {
           drawPolylineChains(ctx, gcScreen);
           ctx.strokeStyle = '#383846';
@@ -923,7 +1169,14 @@ export function SubseaCanvas({
         }
 
         if (failoverBaselinePath && failoverChains.length > 0) {
-          const failScreen = projectChainsToScreen(projection, t, failoverChains, size.width, stride);
+          const failScreen = projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            failoverChains,
+            size.width,
+            stride,
+            globeCenter
+          );
           drawPolylineChains(ctx, failScreen);
           ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
           ctx.lineWidth = 1.6;
@@ -933,13 +1186,20 @@ export function SubseaCanvas({
         }
 
         if (simulatedChains.length > 0) {
-          const simScreen = projectChainsToScreen(projection, t, simulatedChains, size.width, stride);
+          const simScreen = projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            simulatedChains,
+            size.width,
+            stride,
+            globeCenter
+          );
           drawPolylineChains(ctx, simScreen);
           ctx.strokeStyle = '#FF5500';
           ctx.lineWidth = 2.5;
           ctx.stroke();
 
-          if (!prefersReducedMotion && pingElapsedMs === null) {
+          if (!prefersReducedMotion && !pingRun) {
             const dashOffset = -((timestamp * 0.045) % 36);
             ctx.strokeStyle = '#FFB088';
             ctx.lineWidth = 2.0;
@@ -951,17 +1211,16 @@ export function SubseaCanvas({
           }
         }
 
-        // PING TRACE Live Photon Race: Fiber (#FF5500) vs Vacuum Great-Circle (#9494A3)
-        if (pingElapsedMs !== null && !prefersReducedMotion) {
-          // Fiber photon round-trip progress
-          const fiberRoundTripFrac = Math.min(1, pingElapsedMs / Math.max(simulatedPath.operationalRttMs, 1));
-          const fiberPathPos =
-            fiberRoundTripFrac <= 0.5
-              ? fiberRoundTripFrac * 2
-              : (1 - fiberRoundTripFrac) * 2;
-          const fiberGeo = interpolateAlongRoute(simulatedPath.routeWaypoints, fiberPathPos);
-          if (fiberGeo) {
-            const fp = projectToScreen(projection, t, fiberGeo);
+        // Imperative PING TRACE Photon Race computed directly from `timestamp` (0 React re-renders!)
+        if (pingRun && !prefersReducedMotion) {
+          const frac = Math.min(1, Math.max(0, (timestamp - pingRun.startTimeMs) / pingRun.animDurationMs));
+          const elapsedMs = frac * pingRun.totalRttMs;
+
+          const fiberFrac = Math.min(1, elapsedMs / Math.max(simulatedPath.operationalRttMs, 1));
+          const fiberPos = fiberFrac <= 0.5 ? fiberFrac * 2 : (1 - fiberFrac) * 2;
+          const fiberGeo = interpolateAlongRoute(simulatedPath.routeWaypoints, fiberPos);
+          if (fiberGeo && (!globeCenter || isPointVisibleOnGlobe(fiberGeo, globeCenter))) {
+            const fp = projectToScreen(activeProj, activeTransform, fiberGeo);
             if (fp) {
               ctx.strokeStyle = '#FF5500';
               ctx.lineWidth = 1.5;
@@ -971,13 +1230,11 @@ export function SubseaCanvas({
             }
           }
 
-          // Vacuum reference photon racing along great-circle arc
-          const vacRoundTripFrac = Math.min(1, pingElapsedMs / Math.max(simulatedPath.vacuumRttMs, 1));
-          const vacPathPos =
-            vacRoundTripFrac <= 0.5 ? vacRoundTripFrac * 2 : (1 - vacRoundTripFrac) * 2;
-          const vacGeo = interpolateAlongRoute([simulatedPath.greatCircleWaypoints], vacPathPos);
-          if (vacGeo) {
-            const vp = projectToScreen(projection, t, vacGeo);
+          const vacFrac = Math.min(1, elapsedMs / Math.max(simulatedPath.vacuumRttMs, 1));
+          const vacPos = vacFrac <= 0.5 ? vacFrac * 2 : (1 - vacFrac) * 2;
+          const vacGeo = interpolateAlongRoute([simulatedPath.greatCircleWaypoints], vacPos);
+          if (vacGeo && (!globeCenter || isPointVisibleOnGlobe(vacGeo, globeCenter))) {
+            const vp = projectToScreen(activeProj, activeTransform, vacGeo);
             if (vp) {
               ctx.fillStyle = '#09090B';
               ctx.fillRect(vp[0] - 3.5, vp[1] - 3.5, 7, 7);
@@ -989,16 +1246,21 @@ export function SubseaCanvas({
         }
       }
 
-      // Selected Cable (#FF5500 + directional pulse + high-zoom EDFA repeater ticks)
+      // Selected Cable (#FF5500 + directional pulse + high-zoom EDFA ticks)
       if (selectedCableId) {
-        const selChains = cableScreenChainsMapRef.current.get(selectedCableId);
-        if (selChains && selChains.length > 0) {
+        const rawSel = CABLE_CHAINS.get(selectedCableId);
+        const selChains =
+          cableScreenChainsMapRef.current.get(selectedCableId) ??
+          (rawSel
+            ? projectChainsToScreen(activeProj, activeTransform, rawSel, size.width, stride, globeCenter)
+            : []);
+        if (selChains.length > 0) {
           drawPolylineChains(ctx, selChains);
           ctx.strokeStyle = '#FF5500';
           ctx.lineWidth = 2.5;
           ctx.stroke();
 
-          if (t.k >= 3.0) {
+          if (activeZoom >= 3.0) {
             drawRepeaterTicks(ctx, selChains, 22);
           }
 
@@ -1015,9 +1277,57 @@ export function SubseaCanvas({
         }
       }
 
+      // Geodesic Measure Ruler Overlay (Works in BOTH 2D & 3D Modes)
+      if (measureActive) {
+        if (measurement) {
+          const arcScreen = projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            [measurement.arcPoints],
+            size.width,
+            1,
+            globeCenter
+          );
+          if (arcScreen.length > 0) {
+            drawPolylineChains(ctx, arcScreen);
+            ctx.strokeStyle = '#FF5500';
+            ctx.lineWidth = 1.75;
+            ctx.setLineDash([6, 4]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // 1,000 km intermediate ticks
+          ctx.fillStyle = '#F2F2F5';
+          for (const tk of measurement.tickPoints) {
+            if (globeCenter && !isPointVisibleOnGlobe(tk, globeCenter)) continue;
+            const tp = projectToScreen(activeProj, activeTransform, tk);
+            if (tp) ctx.fillRect(tp[0] - 1.5, tp[1] - 1.5, 3, 3);
+          }
+        }
+
+        const drawPin = (coord: [number, number] | null, label: string) => {
+          if (!coord || (globeCenter && !isPointVisibleOnGlobe(coord, globeCenter))) return;
+          const sp = projectToScreen(activeProj, activeTransform, coord);
+          if (!sp) return;
+          ctx.fillStyle = '#09090B';
+          ctx.fillRect(sp[0] - 5, sp[1] - 5, 10, 10);
+          ctx.strokeStyle = '#FF5500';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(sp[0] - 5, sp[1] - 5, 10, 10);
+          ctx.font = '600 9px "JetBrains Mono Variable", "JetBrains Mono", monospace';
+          ctx.fillStyle = '#F2F2F5';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, sp[0] + 9, sp[1]);
+        };
+        drawPin(measurePoints.a, 'PT-A');
+        drawPin(measurePoints.b, 'PT-B');
+      }
+
       // Offshore Branching Unit (BU) Hollow Diamond Markers
       for (const bu of ALL_BRANCHING_UNITS) {
-        const pt = projectToScreen(projection, t, bu.coords);
+        if (globeCenter && !isPointVisibleOnGlobe(bu.coords, globeCenter)) continue;
+        const pt = projectToScreen(activeProj, activeTransform, bu.coords);
         if (!pt) continue;
         const [bx, by] = pt;
         if (bx < -10 || bx > size.width + 10 || by < -10 || by > size.height + 10) continue;
@@ -1093,7 +1403,7 @@ export function SubseaCanvas({
           if (isSelectedSt || isSimEndpoint) priority = 100;
           else if (isHoveredSt || isOnSelectedCable || isSimTransit) priority = 80;
           else if (station.isExchangeHub) priority = 50;
-          else if (t.k >= 1.8) priority = 20;
+          else if (activeZoom >= 1.8) priority = 20;
 
           if (priority > 0) {
             labelCandidates.push({
@@ -1118,16 +1428,9 @@ export function SubseaCanvas({
           const textW = ctx.measureText(lbl.text).width;
           const lx = lbl.x + 7;
           const ly = lbl.y;
-          const box: [number, number, number, number] = [
-            lx - 4,
-            ly - 8,
-            lx + textW + 4,
-            ly + 8,
-          ];
+          const box: [number, number, number, number] = [lx - 4, ly - 8, lx + textW + 4, ly + 8];
 
-          if (box[2] > maxLabelRight || box[1] < 8 || box[3] > size.height - 8) {
-            continue;
-          }
+          if (box[2] > maxLabelRight || box[1] < 8 || box[3] > size.height - 8) continue;
 
           let collides = false;
           for (const existing of placedBoxes) {
@@ -1167,8 +1470,8 @@ export function SubseaCanvas({
       }
 
       // Bathymetry Scrub Live Distance Locator Marker
-      if (scrubCoord && scrubDistanceKm !== null) {
-        const sp = projectToScreen(projection, t, scrubCoord);
+      if (scrubCoord && scrubDistanceKm !== null && (!globeCenter || isPointVisibleOnGlobe(scrubCoord, globeCenter))) {
+        const sp = projectToScreen(activeProj, activeTransform, scrubCoord);
         if (sp) {
           const [sx, sy] = sp;
           ctx.strokeStyle = '#F2F2F5';
@@ -1194,8 +1497,8 @@ export function SubseaCanvas({
       }
 
       // Focused Fault Pulsing Reticle (#EF4444)
-      if (focusedFault) {
-        const fp = projectToScreen(projection, t, focusedFault.coordinates);
+      if (focusedFault && (!globeCenter || isPointVisibleOnGlobe(focusedFault.coordinates, globeCenter))) {
+        const fp = projectToScreen(activeProj, activeTransform, focusedFault.coordinates);
         if (fp) {
           const [fx, fy] = fp;
           const phase = prefersReducedMotion ? 0.35 : (timestamp % 1400) / 1400;
@@ -1242,8 +1545,7 @@ export function SubseaCanvas({
 
       ctx.restore();
 
-      // Keep mini-map synced when visible
-      if (!isMobile && !isTablet && t.k >= 2.2) {
+      if (showMiniMap) {
         drawMiniMap();
       }
 
@@ -1265,13 +1567,20 @@ export function SubseaCanvas({
       }
     };
   }, [
+    mapMode,
     size.width,
     size.height,
-    projection,
+    dpr,
+    flatProjection,
     centerLon,
     visibleCables,
+    timelineYear,
     selection,
     compareCableId,
+    externalHoveredCableId,
+    measureActive,
+    measurePoints,
+    measurement,
     simulatedPath,
     simulatedChains,
     failoverBaselinePath,
@@ -1279,7 +1588,7 @@ export function SubseaCanvas({
     greatCircleChains,
     chokepointCircleGeo,
     activeChokepointId,
-    pingElapsedMs,
+    pingRun,
     focusedFault,
     land50mGeo,
     nightHemisphereGeo,
@@ -1288,6 +1597,7 @@ export function SubseaCanvas({
     scrubCoord,
     scrubDistanceKm,
     rightInsetPx,
+    showMiniMap,
     isMobile,
     isTablet,
     prefersReducedMotion,
@@ -1298,7 +1608,7 @@ export function SubseaCanvas({
     requestDraw,
   ]);
 
-  // Execute each cameraRequest STRICTLY ONCE (fixes Bug #1 stale camera hijacking!)
+  // Execute each cameraRequest strictly once (handles BOTH 2D and 3D spherical fly-to!)
   useEffect(() => {
     if (!cameraRequest || cameraRequest.id === lastHandledCameraReqIdRef.current) {
       return;
@@ -1306,10 +1616,47 @@ export function SubseaCanvas({
     lastHandledCameraReqIdRef.current = cameraRequest.id;
     velocityRef.current = { vx: 0, vy: 0 };
 
+    if (mapMode === '3d') {
+      let target: GlobeState = { ...INITIAL_GLOBE };
+      if (cameraRequest.kind === 'point' && cameraRequest.lonLat) {
+        target = {
+          lon: normalizeLon(cameraRequest.lonLat[0]),
+          lat: clampGlobeLat(cameraRequest.lonLat[1]),
+          zoom: clampGlobeZoom((cameraRequest.zoom ?? 2.4) * 0.65),
+        };
+      } else if (cameraRequest.kind === 'bounds' && cameraRequest.waypoints) {
+        const [lon, lat] = computeGeoCentroid(cameraRequest.waypoints);
+        target = { lon, lat, zoom: 1.45 };
+      } else if (cameraRequest.kind === 'zoomDelta' && cameraRequest.zoomFactor) {
+        target = {
+          ...globeRef.current,
+          zoom: clampGlobeZoom(globeRef.current.zoom * cameraRequest.zoomFactor),
+        };
+      }
+
+      if (prefersReducedMotion) {
+        globeRef.current = target;
+        fly3dRef.current = null;
+        maybeLoad50mLand(target.zoom);
+        syncHudScale();
+        requestDraw();
+        return;
+      }
+
+      fly3dRef.current = {
+        start: { ...globeRef.current },
+        end: target,
+        startTime: performance.now(),
+        durationMs: 360,
+      };
+      requestDraw();
+      return;
+    }
+
     let target: CameraTransform = INITIAL_TRANSFORM;
     if (cameraRequest.kind === 'point' && cameraRequest.lonLat) {
       target = computeFlyToTransform(
-        projection,
+        flatProjection,
         cameraRequest.lonLat,
         cameraRequest.zoom ?? 3.6,
         size.width,
@@ -1318,7 +1665,7 @@ export function SubseaCanvas({
       );
     } else if (cameraRequest.kind === 'bounds' && cameraRequest.waypoints) {
       target = computeBoundsTransform(
-        projection,
+        flatProjection,
         cameraRequest.waypoints,
         size.width,
         size.height,
@@ -1339,14 +1686,14 @@ export function SubseaCanvas({
 
     if (prefersReducedMotion) {
       transformRef.current = target;
-      flyTargetRef.current = null;
+      fly2dRef.current = null;
       maybeLoad50mLand(target.k);
       syncHudScale();
       requestDraw();
       return;
     }
 
-    flyTargetRef.current = {
+    fly2dRef.current = {
       start: { ...transformRef.current },
       end: target,
       startTime: performance.now(),
@@ -1355,7 +1702,8 @@ export function SubseaCanvas({
     requestDraw();
   }, [
     cameraRequest,
-    projection,
+    mapMode,
+    flatProjection,
     size.width,
     size.height,
     rightInsetPx,
@@ -1365,19 +1713,32 @@ export function SubseaCanvas({
     requestDraw,
   ]);
 
-  // Non-passive wheel zoom toward cursor
+  // Non-passive wheel zoom (works in BOTH 2D and 3D Globe modes)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      flyTargetRef.current = null;
+      fly2dRef.current = null;
+      fly3dRef.current = null;
       velocityRef.current = { vx: 0, vy: 0 };
+      const factor = Math.exp(-e.deltaY * 0.0018);
+
+      if (mapMode === '3d') {
+        globeRef.current = {
+          ...globeRef.current,
+          zoom: clampGlobeZoom(globeRef.current.zoom * factor),
+        };
+        maybeLoad50mLand(globeRef.current.zoom);
+        syncHudScale();
+        requestDraw();
+        return;
+      }
+
       const rect = canvas.getBoundingClientRect();
       const focalX = e.clientX - rect.left;
       const focalY = e.clientY - rect.top;
-      const factor = Math.exp(-e.deltaY * 0.0018);
       const next = zoomAtPoint(
         transformRef.current,
         transformRef.current.k * factor,
@@ -1394,23 +1755,22 @@ export function SubseaCanvas({
 
     canvas.addEventListener('wheel', handleWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', handleWheel);
-  }, [size.width, size.height, maybeLoad50mLand, syncHudScale, requestDraw]);
+  }, [mapMode, size.width, size.height, maybeLoad50mLand, syncHudScale, requestDraw]);
 
-  const setCanvasCursor = (cursor: 'grab' | 'grabbing' | 'pointer') => {
+  const setCanvasCursor = (cursor: 'grab' | 'grabbing' | 'pointer' | 'crosshair') => {
     if (canvasRef.current) {
       canvasRef.current.style.cursor = cursor;
     }
   };
 
-  // Smoothly pan camera left if user clicks an item directly underneath the desktop 420px drawer zone
   const panIfOccludedByDesktopDrawer = (clickX: number, clickY: number) => {
-    if (isMobile || isTablet) return;
+    if (isMobile || isTablet || mapMode === '3d') return;
     const desktopDrawerWidth = 420;
     if (clickX <= size.width - desktopDrawerWidth - 24) return;
-    const geo = screenToGeo(projection, transformRef.current, clickX, clickY);
+    const geo = screenToGeo(flatProjection, transformRef.current, clickX, clickY);
     if (!geo) return;
     const target = computeFlyToTransform(
-      projection,
+      flatProjection,
       geo,
       Math.max(transformRef.current.k, 1.5),
       size.width,
@@ -1423,7 +1783,7 @@ export function SubseaCanvas({
       requestDraw();
       return;
     }
-    flyTargetRef.current = {
+    fly2dRef.current = {
       start: { ...transformRef.current },
       end: target,
       startTime: performance.now(),
@@ -1432,10 +1792,22 @@ export function SubseaCanvas({
     requestDraw();
   };
 
-  // Mouse handlers
+  const handleMeasureClick = (px: number, py: number) => {
+    const activeProj = getActiveProjection();
+    const activeTransform = mapMode === '3d' ? INITIAL_TRANSFORM : transformRef.current;
+    const geo = screenToGeo(activeProj, activeTransform, px, py);
+    if (!geo) return;
+    setMeasurePoints((prev) => {
+      if (!prev.a || prev.b) return { a: geo, b: null };
+      return { a: prev.a, b: geo };
+    });
+  };
+
+  // Mouse handlers (Zero React re-renders on mousemove!)
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
-    flyTargetRef.current = null;
+    fly2dRef.current = null;
+    fly3dRef.current = null;
     velocityRef.current = { vx: 0, vy: 0 };
     isInteractingRef.current = true;
     dragStateRef.current = {
@@ -1458,8 +1830,14 @@ export function SubseaCanvas({
     const py = e.clientY - rect.top;
 
     pointerScreenRef.current = { x: px, y: py };
-    const geo = screenToGeo(projection, transformRef.current, px, py);
-    setCursorCoords(geo);
+
+    // Imperative DOM coordinate update (0 React re-renders!)
+    const activeProj = getActiveProjection();
+    const activeTransform = mapMode === '3d' ? INITIAL_TRANSFORM : transformRef.current;
+    const geo = screenToGeo(activeProj, activeTransform, px, py);
+    if (coordsTextRef.current) {
+      coordsTextRef.current.textContent = formatCoordinates(geo);
+    }
 
     if (dragStateRef.current.active) {
       const now = performance.now();
@@ -1470,11 +1848,6 @@ export function SubseaCanvas({
       dragStateRef.current.lastY = e.clientY;
       dragStateRef.current.lastMoveTime = now;
 
-      velocityRef.current = {
-        vx: Math.max(-28, Math.min(28, (dx / dt) * 16)),
-        vy: Math.max(-28, Math.min(28, (dy / dt) * 16)),
-      };
-
       if (
         Math.hypot(
           e.clientX - dragStateRef.current.startX,
@@ -1484,17 +1857,42 @@ export function SubseaCanvas({
         dragStateRef.current.moved = true;
       }
 
-      transformRef.current = clampTransform(
-        {
-          k: transformRef.current.k,
-          tx: transformRef.current.tx + dx,
-          ty: transformRef.current.ty + dy,
-        },
-        size.width,
-        size.height
-      );
-      setHoverTarget(null);
+      if (mapMode === '3d') {
+        const sens = 0.28 / globeRef.current.zoom;
+        const dLon = -dx * sens;
+        const dLat = dy * sens;
+        globeRef.current = {
+          lon: normalizeLon(globeRef.current.lon + dLon),
+          lat: clampGlobeLat(globeRef.current.lat + dLat),
+          zoom: globeRef.current.zoom,
+        };
+        velocityRef.current = {
+          vx: Math.max(-4, Math.min(4, (dLon / dt) * 16)),
+          vy: Math.max(-3, Math.min(3, (dLat / dt) * 16)),
+        };
+      } else {
+        velocityRef.current = {
+          vx: Math.max(-28, Math.min(28, (dx / dt) * 16)),
+          vy: Math.max(-28, Math.min(28, (dy / dt) * 16)),
+        };
+        transformRef.current = clampTransform(
+          {
+            k: transformRef.current.k,
+            tx: transformRef.current.tx + dx,
+            ty: transformRef.current.ty + dy,
+          },
+          size.width,
+          size.height
+        );
+      }
+      if (hoverTarget) setHoverTarget(null);
       requestDraw();
+      return;
+    }
+
+    if (measureActive) {
+      setCanvasCursor('crosshair');
+      if (layers.crosshair) requestDraw();
       return;
     }
 
@@ -1537,13 +1935,14 @@ export function SubseaCanvas({
     if (
       hoveredCableRef.current !== null ||
       hoveredStationRef.current !== null ||
-      hoveredFaultRef.current !== null ||
-      layers.crosshair
+      hoveredFaultRef.current !== null
     ) {
       hoveredCableRef.current = null;
       hoveredStationRef.current = null;
       hoveredFaultRef.current = null;
       setHoverTarget(null);
+      requestDraw();
+    } else if (layers.crosshair) {
       requestDraw();
     }
   };
@@ -1554,7 +1953,7 @@ export function SubseaCanvas({
     const staleMs = performance.now() - dragStateRef.current.lastMoveTime;
     dragStateRef.current.active = false;
     isInteractingRef.current = false;
-    setCanvasCursor(hoverTarget ? 'pointer' : 'grab');
+    setCanvasCursor(measureActive ? 'crosshair' : hoverTarget ? 'pointer' : 'grab');
 
     if (staleMs > 60 || !moved) {
       velocityRef.current = { vx: 0, vy: 0 };
@@ -1568,6 +1967,11 @@ export function SubseaCanvas({
       const rect = canvas.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
+
+      if (measureActive) {
+        handleMeasureClick(px, py);
+        return;
+      }
 
       if (layers.faultPins) {
         const fltId = hitTestFaults(px, py, projectedFaultsRef.current, 12);
@@ -1592,13 +1996,12 @@ export function SubseaCanvas({
         return;
       }
 
-      if (focusedFault) {
-        onClearFaultFocus();
-      }
+      if (focusedFault) onClearFaultFocus();
     }
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (measureActive) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -1609,6 +2012,15 @@ export function SubseaCanvas({
       hitTestStations(fx, fy, projectedStationsRef.current, 11) ||
       hitTestCables(fx, fy, projectedCablesRef.current, 10)
     ) {
+      return;
+    }
+
+    if (mapMode === '3d') {
+      const nextZoom = clampGlobeZoom(globeRef.current.zoom * 1.5);
+      globeRef.current = { ...globeRef.current, zoom: nextZoom };
+      maybeLoad50mLand(nextZoom);
+      syncHudScale();
+      requestDraw();
       return;
     }
 
@@ -1627,7 +2039,7 @@ export function SubseaCanvas({
       requestDraw();
       return;
     }
-    flyTargetRef.current = {
+    fly2dRef.current = {
       start: { ...transformRef.current },
       end: next,
       startTime: performance.now(),
@@ -1640,8 +2052,10 @@ export function SubseaCanvas({
     dragStateRef.current.active = false;
     isInteractingRef.current = false;
     pointerScreenRef.current = null;
-    setCursorCoords(null);
-    setCanvasCursor('grab');
+    if (coordsTextRef.current) {
+      coordsTextRef.current.textContent = formatCoordinates(null);
+    }
+    setCanvasCursor(measureActive ? 'crosshair' : 'grab');
     hoveredCableRef.current = null;
     hoveredStationRef.current = null;
     hoveredFaultRef.current = null;
@@ -1649,7 +2063,7 @@ export function SubseaCanvas({
     requestDraw();
   };
 
-  // Touch pan, pinch, 2->1 handoff, double-tap & touchcancel
+  // Touch handlers (2D pan/pinch AND 3D spherical rotation/pinch!)
   const resetTouchState = () => {
     dragStateRef.current.active = false;
     pinchStateRef.current.active = false;
@@ -1659,7 +2073,8 @@ export function SubseaCanvas({
   };
 
   const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    flyTargetRef.current = null;
+    fly2dRef.current = null;
+    fly3dRef.current = null;
     velocityRef.current = { vx: 0, vy: 0 };
     isInteractingRef.current = true;
     const canvas = canvasRef.current;
@@ -1703,29 +2118,36 @@ export function SubseaCanvas({
       const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
       const midX = (t0.clientX + t1.clientX) * 0.5 - rect.left;
       const midY = (t0.clientY + t1.clientY) * 0.5 - rect.top;
-
       const scaleFactor = dist / Math.max(pinchStateRef.current.lastDist, 1);
-      const panDx = midX - pinchStateRef.current.lastMidX;
-      const panDy = midY - pinchStateRef.current.lastMidY;
 
-      const zoomed = zoomAtPoint(
-        {
-          k: transformRef.current.k,
-          tx: transformRef.current.tx + panDx,
-          ty: transformRef.current.ty + panDy,
-        },
-        transformRef.current.k * scaleFactor,
-        midX,
-        midY,
-        size.width,
-        size.height
-      );
+      if (mapMode === '3d') {
+        globeRef.current = {
+          ...globeRef.current,
+          zoom: clampGlobeZoom(globeRef.current.zoom * scaleFactor),
+        };
+        maybeLoad50mLand(globeRef.current.zoom);
+      } else {
+        const panDx = midX - pinchStateRef.current.lastMidX;
+        const panDy = midY - pinchStateRef.current.lastMidY;
+        const zoomed = zoomAtPoint(
+          {
+            k: transformRef.current.k,
+            tx: transformRef.current.tx + panDx,
+            ty: transformRef.current.ty + panDy,
+          },
+          transformRef.current.k * scaleFactor,
+          midX,
+          midY,
+          size.width,
+          size.height
+        );
+        transformRef.current = zoomed;
+        maybeLoad50mLand(zoomed.k);
+      }
 
-      transformRef.current = zoomed;
       pinchStateRef.current.lastDist = dist;
       pinchStateRef.current.lastMidX = midX;
       pinchStateRef.current.lastMidY = midY;
-      maybeLoad50mLand(zoomed.k);
       syncHudScale();
       requestDraw();
       return;
@@ -1742,11 +2164,6 @@ export function SubseaCanvas({
       dragStateRef.current.lastY = t0.clientY;
       dragStateRef.current.lastMoveTime = now;
 
-      velocityRef.current = {
-        vx: Math.max(-24, Math.min(24, (dx / dt) * 16)),
-        vy: Math.max(-24, Math.min(24, (dy / dt) * 16)),
-      };
-
       if (
         Math.hypot(
           t0.clientX - dragStateRef.current.startX,
@@ -1756,15 +2173,34 @@ export function SubseaCanvas({
         dragStateRef.current.moved = true;
       }
 
-      transformRef.current = clampTransform(
-        {
-          k: transformRef.current.k,
-          tx: transformRef.current.tx + dx,
-          ty: transformRef.current.ty + dy,
-        },
-        size.width,
-        size.height
-      );
+      if (mapMode === '3d') {
+        const sens = 0.34 / globeRef.current.zoom;
+        const dLon = -dx * sens;
+        const dLat = dy * sens;
+        globeRef.current = {
+          lon: normalizeLon(globeRef.current.lon + dLon),
+          lat: clampGlobeLat(globeRef.current.lat + dLat),
+          zoom: globeRef.current.zoom,
+        };
+        velocityRef.current = {
+          vx: Math.max(-4, Math.min(4, (dLon / dt) * 16)),
+          vy: Math.max(-3, Math.min(3, (dLat / dt) * 16)),
+        };
+      } else {
+        velocityRef.current = {
+          vx: Math.max(-24, Math.min(24, (dx / dt) * 16)),
+          vy: Math.max(-24, Math.min(24, (dy / dt) * 16)),
+        };
+        transformRef.current = clampTransform(
+          {
+            k: transformRef.current.k,
+            tx: transformRef.current.tx + dx,
+            ty: transformRef.current.ty + dy,
+          },
+          size.width,
+          size.height
+        );
+      }
       requestDraw();
     }
   };
@@ -1812,6 +2248,11 @@ export function SubseaCanvas({
       const px = tapX - rect.left;
       const py = tapY - rect.top;
 
+      if (measureActive) {
+        handleMeasureClick(px, py);
+        return;
+      }
+
       if (layers.faultPins) {
         const fltId = hitTestFaults(px, py, projectedFaultsRef.current, 22);
         const flt = fltId ? FAULT_BY_ID.get(fltId) : null;
@@ -1838,16 +2279,24 @@ export function SubseaCanvas({
         now - lastTapRef.current.time < 300 &&
         Math.hypot(px - lastTapRef.current.x, py - lastTapRef.current.y) < 28
       ) {
-        const next = zoomAtPoint(
-          transformRef.current,
-          transformRef.current.k * 1.8,
-          px,
-          py,
-          size.width,
-          size.height
-        );
-        transformRef.current = next;
-        maybeLoad50mLand(next.k);
+        if (mapMode === '3d') {
+          globeRef.current = {
+            ...globeRef.current,
+            zoom: clampGlobeZoom(globeRef.current.zoom * 1.5),
+          };
+          maybeLoad50mLand(globeRef.current.zoom);
+        } else {
+          const next = zoomAtPoint(
+            transformRef.current,
+            transformRef.current.k * 1.8,
+            px,
+            py,
+            size.width,
+            size.height
+          );
+          transformRef.current = next;
+          maybeLoad50mLand(next.k);
+        }
         syncHudScale();
         requestDraw();
         lastTapRef.current.time = 0;
@@ -1857,7 +2306,6 @@ export function SubseaCanvas({
     }
   };
 
-  // Interactive Mini-Map Pan
   const panFromMiniMapEvent = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const mini = miniMapCanvasRef.current;
     if (!mini) return;
@@ -1866,10 +2314,10 @@ export function SubseaCanvas({
     const my = e.clientY - rect.top;
     const lonLat = miniMapProjection.invert?.([mx, my]);
     if (!lonLat || !Number.isFinite(lonLat[0]) || !Number.isFinite(lonLat[1])) return;
-    flyTargetRef.current = null;
+    fly2dRef.current = null;
     velocityRef.current = { vx: 0, vy: 0 };
     transformRef.current = computeFlyToTransform(
-      projection,
+      flatProjection,
       [lonLat[0], lonLat[1]],
       transformRef.current.k,
       size.width,
@@ -1880,8 +2328,19 @@ export function SubseaCanvas({
   };
 
   const stepZoom = (deltaFactor: number) => {
-    flyTargetRef.current = null;
+    fly2dRef.current = null;
+    fly3dRef.current = null;
     velocityRef.current = { vx: 0, vy: 0 };
+    if (mapMode === '3d') {
+      globeRef.current = {
+        ...globeRef.current,
+        zoom: clampGlobeZoom(globeRef.current.zoom * deltaFactor),
+      };
+      maybeLoad50mLand(globeRef.current.zoom);
+      syncHudScale();
+      requestDraw();
+      return;
+    }
     const next = zoomAtPoint(
       transformRef.current,
       transformRef.current.k * deltaFactor,
@@ -1898,13 +2357,30 @@ export function SubseaCanvas({
 
   const handleFitAll = () => {
     velocityRef.current = { vx: 0, vy: 0 };
+    if (mapMode === '3d') {
+      if (prefersReducedMotion) {
+        globeRef.current = { ...INITIAL_GLOBE };
+        syncHudScale();
+        requestDraw();
+        return;
+      }
+      fly3dRef.current = {
+        start: { ...globeRef.current },
+        end: { ...INITIAL_GLOBE },
+        startTime: performance.now(),
+        durationMs: 280,
+      };
+      requestDraw();
+      return;
+    }
+
     if (prefersReducedMotion) {
       transformRef.current = INITIAL_TRANSFORM;
       syncHudScale();
       requestDraw();
       return;
     }
-    flyTargetRef.current = {
+    fly2dRef.current = {
       start: { ...transformRef.current },
       end: INITIAL_TRANSFORM,
       startTime: performance.now(),
@@ -1918,13 +2394,13 @@ export function SubseaCanvas({
     hoverTarget?.type === 'station' ? STATION_BY_ID.get(hoverTarget.id) : null;
   const hoveredFault = hoverTarget?.type === 'fault' ? FAULT_BY_ID.get(hoverTarget.id) : null;
 
+  const maxActiveZoom = mapMode === '3d' ? GLOBE_MAX_ZOOM : MAX_ZOOM;
+  const minActiveZoom = mapMode === '3d' ? GLOBE_MIN_ZOOM : MIN_ZOOM;
   const touchButtonSize = isMobile || isTablet ? 'w-[44px] h-[44px]' : 'w-8 h-8';
   const rightHudShiftStyle = {
     transform: rightInsetPx > 0 ? `translate3d(-${rightInsetPx}px, 0, 0)` : 'translate3d(0, 0, 0)',
     transition: 'transform var(--dur-std) var(--ease-decel)',
   };
-
-  const showMiniMap = !isMobile && !isTablet && zoomReadout >= 2.2;
 
   return (
     <div
@@ -1934,10 +2410,10 @@ export function SubseaCanvas({
     >
       <canvas
         ref={canvasRef}
-        aria-label="Global subsea fiber-optic cable interactive atlas"
+        aria-label={`Global subsea fiber-optic cable interactive ${mapMode === '3d' ? '3D orthographic globe' : '2D vector atlas'}`}
         role="img"
         className="block w-full h-full touch-none"
-        style={{ cursor: 'grab' }}
+        style={{ cursor: measureActive ? 'crosshair' : 'grab' }}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
@@ -1949,9 +2425,10 @@ export function SubseaCanvas({
         onTouchCancel={resetTouchState}
       />
 
-      {/* Top-Left Filter Pills & Layers Instrument Popover */}
-      <div ref={layersPopoverRef} className="absolute top-3 left-3 flex flex-col items-start gap-1.5 z-20">
+      {/* Top-Left Instrument Control Bar: Status Filters + 2D/3D + Measure + History + Layers */}
+      <div ref={layersPopoverRef} className="absolute top-3 left-3 flex flex-col items-start gap-1.5 z-20 max-w-[calc(100%-24px)]">
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Status Filter Pills */}
           <div
             className="flex items-center gap-1 p-1 border"
             style={{
@@ -1978,7 +2455,8 @@ export function SubseaCanvas({
                   aria-pressed={active}
                   className="mono-data text-[11px] px-2 tracking-wider uppercase transition-colors"
                   style={{
-                    minHeight: isMobile || isTablet ? '36px' : '26px',
+                    minWidth: isTablet ? '44px' : undefined,
+                    minHeight: isTablet ? '44px' : isMobile ? '36px' : '26px',
                     borderRadius: 'var(--radius-xs)',
                     backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
                     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -1993,6 +2471,87 @@ export function SubseaCanvas({
             })}
           </div>
 
+          {/* 2D Atlas / 3D Globe Toggle */}
+          <div
+            className="flex items-center gap-0.5 p-1 border"
+            style={{
+              backgroundColor: 'var(--bg-surface-1)',
+              borderColor: 'var(--border-hairline)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+            role="group"
+            aria-label="Map projection mode"
+          >
+            {(['2d', '3d'] as const).map((m) => {
+              const active = mapMode === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => onMapModeChange(m)}
+                  aria-pressed={active}
+                  aria-label={m === '3d' ? '3D Orthographic Globe (Shortcut G)' : '2D Natural Earth Atlas (Shortcut G)'}
+                  className="mono-data text-[11px] px-2 tracking-wider uppercase"
+                  style={{
+                    minWidth: isTablet ? '44px' : isMobile ? '36px' : undefined,
+                    minHeight: isTablet ? '44px' : isMobile ? '36px' : '26px',
+                    borderRadius: 'var(--radius-xs)',
+                    backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    border: active
+                      ? '1px solid var(--accent-signal-border)'
+                      : '1px solid transparent',
+                  }}
+                >
+                  {m.toUpperCase()}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Measure Geodesic Ruler Toggle */}
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={onToggleMeasure}
+              aria-pressed={measureActive}
+              aria-label="Toggle Geodesic Distance & Latency Ruler (Shortcut M)"
+              className="mono-data text-[11px] px-2.5 flex items-center gap-1.5 border transition-colors"
+              style={{
+                minHeight: isTablet ? '44px' : '36px',
+                backgroundColor: measureActive ? 'var(--accent-signal-dim)' : 'var(--bg-surface-1)',
+                borderColor: measureActive ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                color: measureActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <Ruler size={13} strokeWidth={1.75} style={{ color: measureActive ? 'var(--accent-signal)' : undefined }} />
+              <span>MEASURE</span>
+            </button>
+          )}
+
+          {/* Backbone RFS History Scrubber Toggle */}
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={onToggleTimeline}
+              aria-pressed={timelineOpen}
+              aria-label="Toggle Subsea RFS Commissioning Timeline (Shortcut T)"
+              className="mono-data text-[11px] px-2.5 flex items-center gap-1.5 border transition-colors"
+              style={{
+                minHeight: isTablet ? '44px' : '36px',
+                backgroundColor: timelineOpen ? 'var(--accent-signal-dim)' : 'var(--bg-surface-1)',
+                borderColor: timelineOpen ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                color: timelineOpen ? 'var(--text-primary)' : 'var(--text-secondary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <Clock size={13} strokeWidth={1.75} style={{ color: timelineOpen ? 'var(--accent-signal)' : undefined }} />
+              <span>HISTORY</span>
+            </button>
+          )}
+
+          {/* Layers Popover Toggle */}
           <button
             type="button"
             onClick={() => setLayersOpen((prev) => !prev)}
@@ -2014,21 +2573,60 @@ export function SubseaCanvas({
           </button>
         </div>
 
-        {/* Collapsible Layers & Projection Control Popover */}
+        {/* Collapsible Layers Popover */}
         {layersOpen && (
           <div
-            className="w-[248px] p-3 border flex flex-col gap-3"
+            className="w-[252px] p-3 border flex flex-col gap-3"
             style={{
               backgroundColor: 'var(--bg-surface-1)',
               borderColor: 'var(--border-strong)',
               borderRadius: 'var(--radius-xs)',
             }}
           >
+            {isMobile && (
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleMeasure();
+                    setLayersOpen(false);
+                  }}
+                  aria-pressed={measureActive}
+                  className="mono-data text-[10px] py-2 border flex items-center justify-center gap-1.5"
+                  style={{
+                    borderRadius: 'var(--radius-xs)',
+                    borderColor: measureActive ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                    backgroundColor: measureActive ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Ruler size={12} /> MEASURE
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleTimeline();
+                    setLayersOpen(false);
+                  }}
+                  aria-pressed={timelineOpen}
+                  className="mono-data text-[10px] py-2 border flex items-center justify-center gap-1.5"
+                  style={{
+                    borderRadius: 'var(--radius-xs)',
+                    borderColor: timelineOpen ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+                    backgroundColor: timelineOpen ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Clock size={12} /> HISTORY
+                </button>
+              </div>
+            )}
+
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <span className="micro-label">PROJECTION CENTER</span>
                 <span className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                  {centerLon}°
+                  {mapMode === '3d' ? 'ORTHOGRAPHIC' : `${centerLon}°`}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-1">
@@ -2044,7 +2642,7 @@ export function SubseaCanvas({
                     <button
                       key={opt.lon}
                       type="button"
-                      onClick={() => onCenterLonChange(opt.lon)}
+                      onClick={() => onManualCenterLon(opt.lon)}
                       aria-pressed={active}
                       className="mono-data text-[10px] py-1.5 border"
                       style={{
@@ -2109,30 +2707,103 @@ export function SubseaCanvas({
                 );
               })}
             </div>
+          </div>
+        )}
 
-            <div
-              className="pt-2 border-t grid grid-cols-2 gap-1.5 mono-data text-[10px]"
-              style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-secondary)' }}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-0.5 bg-[#2D2D38] inline-block" /> ACTIVE TRUNK
+        {/* Geodesic Measure Ruler Readout Card */}
+        {measureActive && (
+          <div
+            className="w-[274px] p-3 border flex flex-col gap-2"
+            style={{
+              backgroundColor: 'var(--bg-surface-1)',
+              borderColor: 'var(--accent-signal-border)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="micro-label" style={{ color: 'var(--accent-signal)' }}>
+                GEODESIC LATENCY RULER
               </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-0.5 bg-[#FF5500] inline-block" /> SELECTED
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#EAB308] inline-block" /> DEGRADED
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] inline-block" /> FAULT PIN
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-0.5 bg-[#6366F1] inline-block" /> PLANNED
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2 h-2 border border-[#9494A3] rotate-45 inline-block" /> OFFSHORE BU
-              </span>
+              <div className="flex items-center gap-1">
+                {(measurePoints.a || measurePoints.b) && (
+                  <button
+                    type="button"
+                    onClick={() => setMeasurePoints({ a: null, b: null })}
+                    className="mono-data text-[10px] px-1.5 py-0.5 border"
+                    style={{
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-xs)',
+                    }}
+                  >
+                    CLEAR
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onToggleMeasure}
+                  aria-label="Exit geodesic measure mode"
+                  className="w-6 h-6 flex items-center justify-center border"
+                  style={{
+                    borderColor: 'var(--border-hairline)',
+                    color: 'var(--text-secondary)',
+                    borderRadius: 'var(--radius-xs)',
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
             </div>
+
+            {!measurePoints.a ? (
+              <div className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                CLICK ANY COORDINATE FOR POINT A
+              </div>
+            ) : !measurement ? (
+              <div className="flex flex-col gap-1 mono-data text-[11px]">
+                <div style={{ color: 'var(--text-muted)' }}>
+                  PT-A: {formatCoordinates(measurePoints.a)}
+                </div>
+                <div style={{ color: 'var(--text-primary)' }}>
+                  CLICK SECOND COORDINATE FOR POINT B
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="mono-data text-[10px] flex flex-col gap-0.5" style={{ color: 'var(--text-muted)' }}>
+                  <div>A: {formatCoordinates(measurement.pointA)}</div>
+                  <div>B: {formatCoordinates(measurement.pointB)}</div>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t" style={{ borderColor: 'var(--border-hairline)' }}>
+                  <div>
+                    <div className="micro-label">GEODESIC</div>
+                    <div className="mono-data text-[14px] font-medium" style={{ color: 'var(--accent-signal)' }}>
+                      {measurement.distanceKm.toLocaleString()} km
+                    </div>
+                  </div>
+                  <div>
+                    <div className="micro-label">BEARING</div>
+                    <div className="mono-data text-[14px]" style={{ color: 'var(--text-primary)' }}>
+                      {measurement.bearingDeg.toFixed(1)}°
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-1 pt-1.5 border-t mono-data text-[10px]" style={{ borderColor: 'var(--border-hairline)' }}>
+                  <div>
+                    <div className="text-[9px]" style={{ color: 'var(--text-muted)' }}>VACUUM</div>
+                    <div style={{ color: 'var(--text-secondary)' }}>{measurement.vacuumRttMs.toFixed(1)}ms</div>
+                  </div>
+                  <div>
+                    <div className="text-[9px]" style={{ color: 'var(--text-muted)' }}>G.654.E</div>
+                    <div style={{ color: 'var(--text-primary)' }}>{measurement.silicaRttMs.toFixed(1)}ms</div>
+                  </div>
+                  <div>
+                    <div className="text-[9px]" style={{ color: 'var(--text-muted)' }}>HCF</div>
+                    <div style={{ color: 'var(--accent-signal)' }}>{measurement.hollowCoreRttMs.toFixed(1)}ms</div>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -2171,7 +2842,7 @@ export function SubseaCanvas({
         </div>
       )}
 
-      {/* Bottom-Left Coordinates, Magnification, LOD & Calibrated Metric Scale Bar */}
+      {/* Bottom-Left Imperative Coordinates, Mag, LOD & Scale Bar HUD */}
       <div
         className="absolute bottom-3 left-3 flex items-center gap-2.5 px-2.5 py-1.5 border pointer-events-none"
         style={{
@@ -2184,9 +2855,16 @@ export function SubseaCanvas({
           <>
             <div className="flex items-center gap-1.5">
               <span className="micro-label">POS</span>
-              <span className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                {formatCoordinates(cursorCoords)}
-              </span>
+              <span
+                ref={(node) => {
+                  coordsTextRef.current = node;
+                  if (node && !node.textContent) {
+                    node.textContent = formatCoordinates(null);
+                  }
+                }}
+                className="mono-data text-[11px]"
+                style={{ color: 'var(--text-secondary)' }}
+              />
             </div>
             <div
               className="w-px h-3"
@@ -2198,7 +2876,7 @@ export function SubseaCanvas({
         <div className="flex items-center gap-1.5">
           <span className="micro-label">MAG</span>
           <span className="mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
-            {zoomReadout.toFixed(1)}x
+            {zoomVal.toFixed(1)}x
           </span>
         </div>
         <div
@@ -2209,7 +2887,7 @@ export function SubseaCanvas({
         <div className="flex items-center gap-1.5">
           <span className="micro-label">LOD</span>
           <span className="mono-data text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            {zoomReadout >= 2.0 && land50mGeo ? '50M' : '110M'}
+            {zoomVal >= 2.0 && land50mGeo ? '50M' : '110M'}
           </span>
         </div>
         {!isMobile && size.width >= 540 && (
@@ -2236,7 +2914,7 @@ export function SubseaCanvas({
         )}
       </div>
 
-      {/* Bottom-Right Stack: Spatial Mini-Map Inset (k >= 2.2x) + Zoom Controls */}
+      {/* Bottom-Right Stack: Spatial Mini-Map Inset + Zoom Controls */}
       <div
         className="absolute bottom-3 right-3 z-20 flex flex-col items-end gap-1.5"
         style={rightHudShiftStyle}
@@ -2286,7 +2964,7 @@ export function SubseaCanvas({
           <button
             type="button"
             onClick={() => stepZoom(1.4)}
-            disabled={zoomReadout >= MAX_ZOOM}
+            disabled={zoomVal >= maxActiveZoom - 0.02}
             aria-label="Zoom in"
             className={`${touchButtonSize} flex items-center justify-center border transition-colors disabled:opacity-35`}
             style={{
@@ -2301,7 +2979,7 @@ export function SubseaCanvas({
           <button
             type="button"
             onClick={() => stepZoom(1 / 1.4)}
-            disabled={zoomReadout <= MIN_ZOOM}
+            disabled={zoomVal <= minActiveZoom + 0.02}
             aria-label="Zoom out"
             className={`${touchButtonSize} flex items-center justify-center border transition-colors disabled:opacity-35`}
             style={{
@@ -2332,8 +3010,8 @@ export function SubseaCanvas({
         </div>
       </div>
 
-      {/* Hover Telemetry Tooltip (Clamped on BOTH top and bottom edges) */}
-      {!isMobile && hoverTarget && (hoveredCable || hoveredStation || hoveredFault) && (
+      {/* Hover Telemetry Tooltip */}
+      {!isMobile && !measureActive && hoverTarget && (hoveredCable || hoveredStation || hoveredFault) && (
         <div
           className="absolute pointer-events-none z-20 px-2.5 py-2 border"
           style={{

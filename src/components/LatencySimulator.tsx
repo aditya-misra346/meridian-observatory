@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Cable,
@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { SUBSEA_CHOKEPOINTS } from '../data/chokepoints';
 import { EXCHANGE_HUBS, LANDING_STATIONS, STATION_BY_ID } from '../data/stations';
-import type { ChokepointId, FiberProfileId } from '../data/types';
+import type { ChokepointId, FiberProfileId, PingRunSpec } from '../data/types';
 import {
   FIBER_PROFILES,
   OPERATIONAL_FIXED_OVERHEAD_MS,
@@ -35,9 +35,10 @@ interface LatencySimulatorProps {
   includePlanned: boolean;
   fiberProfile: FiberProfileId;
   activeChokepointId: ChokepointId | null;
-  pingElapsedMs: number | null;
+  pingRun: PingRunSpec | null;
   onChangeOrigin: (id: string) => void;
   onChangeDestination: (id: string) => void;
+  onSelectCorridor: (originId: string, destinationId: string) => void;
   onSwap: () => void;
   onToggleAvoidFaulted: () => void;
   onToggleIncludePlanned: () => void;
@@ -63,6 +64,165 @@ const PRESET_CORRIDORS: Array<{ label: string; origin: string; dest: string }> =
   { label: 'LOS ↔ SAO', origin: 'los', dest: 'sao' },
 ];
 
+/**
+ * Isolated zero-re-render millisecond stopwatch leaf component.
+ * Updates a single DOM span directly via rAF so parent Simulator & App never re-render at 60Hz.
+ */
+const PingStopwatch = memo(function PingStopwatch({
+  pingRun,
+}: {
+  pingRun: PingRunSpec | null;
+}) {
+  const spanRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    const el = spanRef.current;
+    if (!el) return;
+
+    if (!pingRun) {
+      el.textContent = '100× SLOW';
+      return;
+    }
+
+    el.textContent = `0.0 / ${pingRun.totalRttMs.toFixed(1)} ms`;
+    let rafId = 0;
+    const tick = (now: number) => {
+      const frac = Math.min(1, Math.max(0, (now - pingRun.startTimeMs) / pingRun.animDurationMs));
+      el.textContent = `${(frac * pingRun.totalRttMs).toFixed(1)} / ${pingRun.totalRttMs.toFixed(1)} ms`;
+      if (frac < 1) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [pingRun]);
+
+  return (
+    <span
+      ref={spanRef}
+      className="mono-data text-[11px]"
+      style={{ color: 'var(--accent-signal)' }}
+    />
+  );
+});
+
+/**
+ * Precision 76px Cumulative Distance-vs-Latency Step Chart (SVG).
+ */
+const CumulativeLatencyChart = memo(function CumulativeLatencyChart({
+  result,
+}: {
+  result: OpticalPathResult;
+}) {
+  const W = 360;
+  const H = 76;
+  const PAD_L = 34;
+  const PAD_R = 10;
+  const PAD_T = 10;
+  const PAD_B = 18;
+  const plotW = W - PAD_L - PAD_R;
+  const plotH = H - PAD_T - PAD_B;
+
+  const totalKm = Math.max(result.totalDistanceKm, 1);
+  const totalOneWayMs = Math.max(result.fiberRttMs * 0.5, 0.1);
+
+  const segments = useMemo(() => {
+    let accKm = 0;
+    let accMs = 0;
+    return result.hops.map((hop) => {
+      const startKm = accKm;
+      const startMs = accMs;
+      accKm += hop.distanceKm;
+      accMs += hop.fiberRttMs * 0.5;
+      return {
+        x1: Number((PAD_L + (startKm / totalKm) * plotW).toFixed(1)),
+        y1: Number((PAD_T + plotH - (startMs / totalOneWayMs) * plotH).toFixed(1)),
+        x2: Number((PAD_L + (accKm / totalKm) * plotW).toFixed(1)),
+        y2: Number((PAD_T + plotH - (accMs / totalOneWayMs) * plotH).toFixed(1)),
+        segmentType: hop.segmentType,
+        label: hop.label,
+      };
+    });
+  }, [result.hops, totalKm, totalOneWayMs, plotW, plotH]);
+
+  return (
+    <div
+      className="p-2.5 border"
+      style={{
+        backgroundColor: 'var(--bg-canvas)',
+        borderColor: 'var(--border-hairline)',
+        borderRadius: 'var(--radius-xs)',
+      }}
+    >
+      <div className="flex items-center justify-between mb-1">
+        <span className="micro-label">CUMULATIVE ONE-WAY LATENCY PROFILE</span>
+        <span className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+          <span style={{ color: '#FF5500' }}>■</span> SUBSEA ·{' '}
+          <span style={{ color: '#9494A3' }}>■</span> TERRESTRIAL
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full h-auto block"
+        role="img"
+        aria-label={`Cumulative one-way optical latency profile reaching ${totalOneWayMs.toFixed(1)} ms over ${totalKm.toLocaleString()} km`}
+      >
+        {/* Gridlines */}
+        <line x1={PAD_L} y1={PAD_T} x2={W - PAD_R} y2={PAD_T} stroke="#1B1B23" strokeWidth="1" strokeDasharray="2 3" />
+        <line x1={PAD_L} y1={PAD_T + plotH * 0.5} x2={W - PAD_R} y2={PAD_T + plotH * 0.5} stroke="#1B1B23" strokeWidth="1" strokeDasharray="2 3" />
+        <line x1={PAD_L} y1={PAD_T + plotH} x2={W - PAD_R} y2={PAD_T + plotH} stroke="#282832" strokeWidth="1" />
+
+        {/* Y-Axis Labels */}
+        <text x={PAD_L - 4} y={PAD_T + 3} textAnchor="end" fill="#585866" fontSize="8" fontFamily="JetBrains Mono Variable, monospace">
+          {totalOneWayMs.toFixed(0)}ms
+        </text>
+        <text x={PAD_L - 4} y={PAD_T + plotH + 3} textAnchor="end" fill="#585866" fontSize="8" fontFamily="JetBrains Mono Variable, monospace">
+          0ms
+        </text>
+
+        {/* Segments & Station Transition Ticks */}
+        {segments.map((seg, i) => (
+          <g key={i}>
+            <line
+              x1={seg.x1}
+              y1={seg.y1}
+              x2={seg.x2}
+              y2={seg.y2}
+              stroke={seg.segmentType === 'SUBSEA' ? '#FF5500' : '#9494A3'}
+              strokeWidth="1.75"
+              strokeDasharray={seg.segmentType === 'TERRESTRIAL' ? '3 2' : undefined}
+            />
+            <line
+              x1={seg.x2}
+              y1={PAD_T + plotH}
+              x2={seg.x2}
+              y2={PAD_T + plotH + 3}
+              stroke="#32323C"
+              strokeWidth="1"
+            />
+            <rect
+              x={seg.x2 - 1.5}
+              y={seg.y2 - 1.5}
+              width="3"
+              height="3"
+              fill={seg.segmentType === 'SUBSEA' ? '#FF5500' : '#F2F2F5'}
+            />
+          </g>
+        ))}
+
+        {/* X-Axis Distance Labels */}
+        <text x={PAD_L} y={H - 3} textAnchor="start" fill="#585866" fontSize="8" fontFamily="JetBrains Mono Variable, monospace">
+          0 km
+        </text>
+        <text x={W - PAD_R} y={H - 3} textAnchor="end" fill="#585866" fontSize="8" fontFamily="JetBrains Mono Variable, monospace">
+          {totalKm.toLocaleString()} km
+        </text>
+      </svg>
+    </div>
+  );
+});
+
 export function LatencySimulator({
   originId,
   destinationId,
@@ -70,9 +230,10 @@ export function LatencySimulator({
   includePlanned,
   fiberProfile,
   activeChokepointId,
-  pingElapsedMs,
+  pingRun,
   onChangeOrigin,
   onChangeDestination,
+  onSelectCorridor,
   onSwap,
   onToggleAvoidFaulted,
   onToggleIncludePlanned,
@@ -367,7 +528,6 @@ export function LatencySimulator({
             </label>
           </div>
 
-          {/* Preset Corridors */}
           <div className="flex flex-wrap gap-1 pt-0.5">
             {PRESET_CORRIDORS.map((preset) => {
               const active =
@@ -377,10 +537,7 @@ export function LatencySimulator({
                 <button
                   key={preset.label}
                   type="button"
-                  onClick={() => {
-                    onChangeOrigin(preset.origin);
-                    onChangeDestination(preset.dest);
-                  }}
+                  onClick={() => onSelectCorridor(preset.origin, preset.dest)}
                   className="mono-data text-[10px] px-2 py-1 border transition-colors"
                   style={{
                     minHeight: isMobile || isTablet ? '34px' : '24px',
@@ -513,7 +670,7 @@ export function LatencySimulator({
             </button>
           </div>
 
-          {/* PING TRACE Scaled Photon Race Trigger + Live Stopwatch */}
+          {/* PING TRACE Zero-Re-Render Photon Race Trigger */}
           {result && !prefersReducedMotion && (
             <button
               type="button"
@@ -521,31 +678,25 @@ export function LatencySimulator({
               className="w-full px-2.5 py-2 border flex items-center justify-between gap-2 transition-colors"
               style={{
                 minHeight: isMobile || isTablet ? '44px' : '34px',
-                backgroundColor:
-                  pingElapsedMs !== null ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
-                borderColor:
-                  pingElapsedMs !== null ? 'var(--accent-signal-border)' : 'var(--border-strong)',
+                backgroundColor: pingRun ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
+                borderColor: pingRun ? 'var(--accent-signal-border)' : 'var(--border-strong)',
                 borderRadius: 'var(--radius-xs)',
               }}
             >
               <span className="inline-flex items-center gap-2 mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                {pingElapsedMs !== null ? (
+                {pingRun ? (
                   <Square size={11} style={{ color: 'var(--accent-signal)' }} />
                 ) : (
                   <Play size={11} style={{ color: 'var(--accent-signal)' }} />
                 )}
-                <span>{pingElapsedMs !== null ? 'STOP PING TRACE' : 'PING TRACE (FIBER vs VACUUM)'}</span>
+                <span>{pingRun ? 'STOP PING TRACE' : 'PING TRACE (FIBER vs VACUUM)'}</span>
               </span>
-              <span className="mono-data text-[11px]" style={{ color: 'var(--accent-signal)' }}>
-                {pingElapsedMs !== null
-                  ? `${pingElapsedMs.toFixed(1)} / ${result.operationalRttMs.toFixed(1)} ms`
-                  : '100× SLOW'}
-              </span>
+              <PingStopwatch pingRun={pingRun} />
             </button>
           )}
         </div>
 
-        {/* Strategic Chokepoint Outage Stress Test */}
+        {/* Dynamic Chokepoint Stress Test (Top 4 Most-Impacted Clickable Corridors) */}
         <div
           className="p-3 border flex flex-col gap-2"
           style={{
@@ -603,43 +754,56 @@ export function LatencySimulator({
             <div className="pt-2 border-t flex flex-col gap-2" style={{ borderColor: 'var(--border-hairline)' }}>
               <div className="flex items-center justify-between mono-data text-[11px]">
                 <span style={{ color: 'var(--text-secondary)' }}>
-                  {chokepointReport.affectedCableNames.length} SYSTEMS SEVERED
+                  {chokepointReport.affectedCableNames.length} SYSTEMS · {chokepointReport.totalReroutedPairs} PAIRS HIT
                 </span>
                 <span style={{ color: 'var(--status-fault)' }}>
                   -{chokepointReport.severedCapacityTbps.toLocaleString()} Tbps
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-1">
-                {chokepointReport.corridorImpacts.map((cor) => (
-                  <div
-                    key={cor.label}
-                    className="px-2 py-1.5 border flex items-center justify-between gap-1"
-                    style={{
-                      backgroundColor: 'var(--bg-surface-1)',
-                      borderColor: 'var(--border-hairline)',
-                      borderRadius: 'var(--radius-xs)',
-                    }}
-                  >
-                    <span className="mono-data text-[10px]" style={{ color: 'var(--text-secondary)' }}>
-                      {cor.label}
-                    </span>
-                    <span
-                      className="mono-data text-[10px]"
+                {chokepointReport.corridorImpacts.map((cor) => {
+                  const isActivePair =
+                    (originId === cor.originId && destinationId === cor.destinationId) ||
+                    (originId === cor.destinationId && destinationId === cor.originId);
+                  return (
+                    <button
+                      key={cor.label}
+                      type="button"
+                      onClick={() => onSelectCorridor(cor.originId, cor.destinationId)}
+                      title={`Simulate ${cor.label} under this chokepoint outage`}
+                      className="px-2 py-1.5 border flex items-center justify-between gap-1 text-left transition-colors hover:border-[var(--accent-signal-border)]"
                       style={{
-                        color:
-                          cor.deltaMs === null || cor.deltaMs > 1
-                            ? 'var(--status-fault)'
-                            : 'var(--status-active)',
+                        minHeight: isMobile || isTablet ? '36px' : '28px',
+                        backgroundColor: isActivePair
+                          ? 'var(--accent-signal-dim)'
+                          : 'var(--bg-surface-1)',
+                        borderColor: isActivePair
+                          ? 'var(--accent-signal-border)'
+                          : 'var(--border-hairline)',
+                        borderRadius: 'var(--radius-xs)',
                       }}
                     >
-                      {cor.deltaMs === null
-                        ? 'ISOLATED'
-                        : cor.deltaMs > 0.5
-                          ? `+${cor.deltaMs.toFixed(0)}ms`
-                          : '0ms'}
-                    </span>
-                  </div>
-                ))}
+                      <span className="mono-data text-[10px]" style={{ color: 'var(--text-primary)' }}>
+                        {cor.label}
+                      </span>
+                      <span
+                        className="mono-data text-[10px]"
+                        style={{
+                          color:
+                            cor.deltaMs === null || cor.deltaMs > 1
+                              ? 'var(--status-fault)'
+                              : 'var(--status-active)',
+                        }}
+                      >
+                        {cor.deltaMs === null
+                          ? 'ISOLATED'
+                          : cor.deltaMs > 0.5
+                            ? `+${cor.deltaMs.toFixed(0)}ms`
+                            : '0ms'}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -765,7 +929,7 @@ export function LatencySimulator({
               </div>
             </div>
 
-            {/* Latency Budget Decomposition Bar */}
+            {/* RTT Propagation Budget Bar */}
             <div
               className="p-3 border"
               style={{
@@ -812,6 +976,9 @@ export function LatencySimulator({
                 </span>
               </div>
             </div>
+
+            {/* Precision Cumulative Distance-vs-Latency Step Chart */}
+            <CumulativeLatencyChart result={result} />
 
             {/* Hop-by-Hop Breakdown */}
             <div>
