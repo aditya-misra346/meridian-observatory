@@ -1,9 +1,15 @@
 import { geoNaturalEarth1, geoInterpolate, type GeoProjection } from 'd3-geo';
+import { haversineKm } from './opticalPhysics';
 
 export interface CameraTransform {
   k: number;  // Zoom scale [1.0, 8.0]
   tx: number; // Screen-space X translation
   ty: number; // Screen-space Y translation
+}
+
+export interface ScaleBarSpec {
+  widthPx: number;
+  labelKm: string;
 }
 
 export const MIN_ZOOM = 1.0;
@@ -16,22 +22,52 @@ export const INITIAL_TRANSFORM: CameraTransform = {
 };
 
 /**
- * Create a Natural Earth 1 projection fitted tightly to the viewport dimensions.
- * Natural Earth balances ocean area and continental proportions with low polar distortion.
+ * Create a Natural Earth 1 projection rotated to centerLon (0° Atlantic or 180° Pacific)
+ * and fitted tightly to viewport dimensions.
  */
-export function createBaseProjection(width: number, height: number): GeoProjection {
+export function createBaseProjection(
+  width: number,
+  height: number,
+  centerLon = 0
+): GeoProjection {
   const safeW = Math.max(width, 320);
   const safeH = Math.max(height, 240);
   const padX = Math.round(safeW * 0.025);
   const padY = Math.round(safeH * 0.045);
 
-  return geoNaturalEarth1().fitExtent(
-    [
-      [padX, padY],
-      [safeW - padX, safeH - padY],
-    ],
-    { type: 'Sphere' }
-  );
+  return geoNaturalEarth1()
+    .rotate([-centerLon, 0])
+    .fitExtent(
+      [
+        [padX, padY],
+        [safeW - padX, safeH - padY],
+      ],
+      { type: 'Sphere' }
+    );
+}
+
+/**
+ * Detect whether a geographic path is better framed on a Pacific-centered (180°)
+ * or Atlantic-centered (0°) projection so trans-Pacific systems never split across edges.
+ */
+export function detectPreferredCenterLon(waypoints: [number, number][]): 0 | 180 {
+  if (waypoints.length === 0) return 0;
+
+  for (let i = 1; i < waypoints.length; i++) {
+    const prev = waypoints[i - 1];
+    const curr = waypoints[i];
+    if (prev && curr && Math.abs(curr[0] - prev[0]) > 180) {
+      return 180;
+    }
+  }
+
+  let pacificCount = 0;
+  for (const pt of waypoints) {
+    if (pt[0] > 110 || pt[0] < -110) {
+      pacificCount += 1;
+    }
+  }
+  return pacificCount / waypoints.length >= 0.7 ? 180 : 0;
 }
 
 /**
@@ -47,8 +83,8 @@ export function clampTransform(
     return { k: 1, tx: 0, ty: 0 };
   }
 
-  const marginX = width * 0.15;
-  const marginY = height * 0.15;
+  const marginX = width * 0.22;
+  const marginY = height * 0.18;
   const minTx = width * (1 - k) - marginX;
   const maxTx = marginX;
   const minTy = height * (1 - k) - marginY;
@@ -126,32 +162,37 @@ export function screenToGeo(
 }
 
 /**
- * Compute camera transform centering a specific [lon, lat] coordinate at targetZoom.
+ * Compute camera transform centering a specific [lon, lat] coordinate inside the visible
+ * canvas region (accounting for optional rightInsetPx occupied by an overlaid desktop drawer).
  */
 export function computeFlyToTransform(
   projection: GeoProjection,
   lonLat: [number, number],
   targetZoom: number,
   width: number,
-  height: number
+  height: number,
+  rightInsetPx = 0
 ): CameraTransform {
   const base = projection(lonLat);
   if (!base) return INITIAL_TRANSFORM;
   const k = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
-  const tx = width * 0.5 - base[0] * k;
+  const visibleCenterX = (width - rightInsetPx) * 0.5;
+  const tx = visibleCenterX - base[0] * k;
   const ty = height * 0.5 - base[1] * k;
   return clampTransform({ k, tx, ty }, width, height);
 }
 
 /**
- * Compute a camera transform that frames a set of geographic waypoints comfortably.
+ * Compute a camera transform that frames a set of geographic waypoints comfortably
+ * inside the visible canvas region, respecting rightInsetPx and current projection rotation.
  */
 export function computeBoundsTransform(
   projection: GeoProjection,
   waypoints: [number, number][],
   width: number,
   height: number,
-  paddingFraction = 0.16
+  rightInsetPx = 0,
+  paddingFraction = 0.14
 ): CameraTransform {
   if (waypoints.length === 0) return INITIAL_TRANSFORM;
 
@@ -160,48 +201,40 @@ export function computeBoundsTransform(
   let minY = Infinity;
   let maxY = -Infinity;
 
-  // Detect antimeridian-crossing routes (trans-Pacific)
-  let crossesAntimeridian = false;
-  for (let i = 1; i < waypoints.length; i++) {
-    const prev = waypoints[i - 1];
-    const curr = waypoints[i];
-    if (prev && curr && Math.abs(curr[0] - prev[0]) > 180) {
-      crossesAntimeridian = true;
-      break;
-    }
-  }
-
-  if (crossesAntimeridian) {
-    // Keep global overview slightly zoomed for clean trans-Pacific visibility
-    return INITIAL_TRANSFORM;
-  }
-
+  // Check if route wraps across the *current* projection seam
+  let wrapsCurrentSeam = false;
+  let prevScreenX: number | null = null;
   for (const pt of waypoints) {
     const projected = projection(pt);
     if (!projected) continue;
+    if (prevScreenX !== null && Math.abs(projected[0] - prevScreenX) > width * 0.48) {
+      wrapsCurrentSeam = true;
+    }
+    prevScreenX = projected[0];
     if (projected[0] < minX) minX = projected[0];
     if (projected[0] > maxX) maxX = projected[0];
     if (projected[1] < minY) minY = projected[1];
     if (projected[1] > maxY) maxY = projected[1];
   }
 
-  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+  if (wrapsCurrentSeam || !Number.isFinite(minX) || !Number.isFinite(maxX)) {
     return INITIAL_TRANSFORM;
   }
 
+  const visibleW = Math.max(width - rightInsetPx, 240);
   const spanX = Math.max(maxX - minX, 40);
   const spanY = Math.max(maxY - minY, 40);
-  const availW = width * (1 - paddingFraction * 2);
+  const availW = visibleW * (1 - paddingFraction * 2);
   const availH = height * (1 - paddingFraction * 2);
 
-  const k = Math.min(4.2, Math.max(1.25, Math.min(availW / spanX, availH / spanY)));
+  const k = Math.min(4.2, Math.max(1.2, Math.min(availW / spanX, availH / spanY)));
   const centerX = (minX + maxX) * 0.5;
   const centerY = (minY + maxY) * 0.5;
 
   return clampTransform(
     {
       k,
-      tx: width * 0.5 - centerX * k,
+      tx: visibleW * 0.5 - centerX * k,
       ty: height * 0.5 - centerY * k,
     },
     width,
@@ -210,16 +243,14 @@ export function computeBoundsTransform(
 }
 
 /**
- * Geodesically densify and project geographic waypoints into screen-space polyline chains.
- * Cleanly breaks chains across the ±180° antimeridian so Pacific cables never streak across the map.
+ * Geodesically densify geographic waypoints into smooth point sequences.
  */
 export function buildGeodesicChains(
   waypoints: [number, number][],
   subdivisionsPerSegment = 4
 ): [number, number][][] {
   if (waypoints.length < 2) return [];
-  const chains: [number, number][][] = [];
-  let currentChain: [number, number][] = [];
+  const points: [number, number][] = [];
 
   for (let i = 0; i < waypoints.length - 1; i++) {
     const a = waypoints[i];
@@ -228,32 +259,19 @@ export function buildGeodesicChains(
 
     const interpolator = geoInterpolate(a, b);
     const steps = Math.max(1, subdivisionsPerSegment);
-
     for (let s = 0; s <= steps; s++) {
-      if (s === 0 && currentChain.length > 0) continue;
-      const pt = interpolator(s / steps);
-      const prev = currentChain[currentChain.length - 1];
-      if (prev && Math.abs(pt[0] - prev[0]) > 90) {
-        if (currentChain.length >= 2) {
-          chains.push(currentChain);
-        }
-        currentChain = [pt];
-      } else {
-        currentChain.push(pt);
-      }
+      if (s === 0 && points.length > 0) continue;
+      points.push(interpolator(s / steps));
     }
   }
 
-  if (currentChain.length >= 2) {
-    chains.push(currentChain);
-  }
-
-  return chains;
+  return points.length >= 2 ? [points] : [];
 }
 
 /**
  * Project precomputed geodesic chains into screen-space coordinates.
- * Supports vertex stride simplification during mobile touch drag for locked 60fps.
+ * Automatically breaks polylines whenever consecutive points cross the active
+ * projection seam (works seamlessly for both Atlantic 0° and Pacific 180° rotations).
  */
 export function projectChainsToScreen(
   projection: GeoProjection,
@@ -262,7 +280,7 @@ export function projectChainsToScreen(
   viewportWidth: number,
   stride = 1
 ): [number, number][][] {
-  const jumpLimit = viewportWidth * 0.35 * transform.k;
+  const jumpLimit = viewportWidth * 0.34 * transform.k;
   const projectedChains: [number, number][][] = [];
 
   for (const chain of chains) {
@@ -295,6 +313,92 @@ export function projectChainsToScreen(
   }
 
   return projectedChains;
+}
+
+/**
+ * Interpolate an exact geographic [lon, lat] along a cable's main waypoints
+ * for a given scrubbed distance in km (used for Bathymetry <-> Atlas sync).
+ */
+export function interpolateCoordAtDistanceKm(
+  waypoints: [number, number][],
+  distanceKm: number,
+  declaredLengthKm: number
+): [number, number] | null {
+  if (waypoints.length === 0) return null;
+  if (waypoints.length === 1) return waypoints[0] ?? null;
+
+  const segLengths: number[] = [];
+  let rawTotal = 0;
+  for (let i = 0; i < waypoints.length - 1; i++) {
+    const a = waypoints[i];
+    const b = waypoints[i + 1];
+    const len = a && b ? haversineKm(a, b) : 0;
+    segLengths.push(len);
+    rawTotal += len;
+  }
+
+  if (rawTotal <= 0) return waypoints[0] ?? null;
+
+  const ratio = Math.min(1, Math.max(0, distanceKm / Math.max(declaredLengthKm, 1)));
+  const targetRaw = ratio * rawTotal;
+
+  let accum = 0;
+  for (let i = 0; i < segLengths.length; i++) {
+    const segLen = segLengths[i] ?? 0;
+    if (accum + segLen >= targetRaw || i === segLengths.length - 1) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      if (!a || !b) return a ?? b ?? null;
+      const localT = segLen > 0 ? Math.min(1, Math.max(0, (targetRaw - accum) / segLen)) : 0;
+      return geoInterpolate(a, b)(localT);
+    }
+    accum += segLen;
+  }
+
+  return waypoints[waypoints.length - 1] ?? null;
+}
+
+/**
+ * Compute a dynamic metric scale bar calibrated to screen center latitude.
+ */
+export function computeScaleBar(
+  projection: GeoProjection,
+  transform: CameraTransform,
+  width: number,
+  height: number
+): ScaleBarSpec {
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const p1 = screenToGeo(projection, transform, cx - 40, cy);
+  const p2 = screenToGeo(projection, transform, cx + 40, cy);
+
+  if (!p1 || !p2) {
+    return { widthPx: 64, labelKm: '2,000 km' };
+  }
+
+  const kmPerPx = Math.max(haversineKm(p1, p2) / 80, 0.5);
+  const niceSteps = [100, 200, 250, 500, 1000, 2000, 4000];
+  let bestKm = 1000;
+  let bestPx = 64;
+
+  for (const stepKm of niceSteps) {
+    const px = stepKm / kmPerPx;
+    if (px >= 42 && px <= 108) {
+      bestKm = stepKm;
+      bestPx = px;
+      break;
+    }
+  }
+
+  if (bestPx < 42 || bestPx > 108) {
+    bestKm = niceSteps[niceSteps.length - 1] ?? 4000;
+    bestPx = Math.min(108, Math.max(42, bestKm / kmPerPx));
+  }
+
+  return {
+    widthPx: Math.round(bestPx),
+    labelKm: `${bestKm.toLocaleString()} km`,
+  };
 }
 
 export function formatCoordinates(lonLat: [number, number] | null): string {

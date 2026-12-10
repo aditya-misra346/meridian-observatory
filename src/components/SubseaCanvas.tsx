@@ -3,10 +3,23 @@ import { geoGraticule, geoPath, type GeoPermissibleObjects } from 'd3-geo';
 import { feature } from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
 import land110mRaw from 'world-atlas/land-110m.json';
-import { Crosshair, Minus, Plus } from 'lucide-react';
-import { SUBSEA_CABLES, CABLE_BY_ID } from '../data/cables';
+import { Crosshair, Layers, Minus, Plus } from 'lucide-react';
+import {
+  SUBSEA_CABLES,
+  CABLE_BY_ID,
+  getCableAllStationIds,
+  getCableAllWaypointChains,
+} from '../data/cables';
+import { FAULT_EVENTS } from '../data/faults';
 import { LANDING_STATIONS, STATION_BY_ID } from '../data/stations';
-import type { AtlasFilter, DossierSelection, FaultEvent } from '../data/types';
+import { TECTONIC_FEATURES } from '../data/tectonics';
+import type {
+  AtlasFilter,
+  CanvasLayerVisibility,
+  DossierSelection,
+  FaultEvent,
+  ProjectionPreset,
+} from '../data/types';
 import type { OpticalPathResult } from '../engine/opticalPhysics';
 import {
   INITIAL_TRANSFORM,
@@ -16,27 +29,33 @@ import {
   clampTransform,
   computeBoundsTransform,
   computeFlyToTransform,
+  computeScaleBar,
   createBaseProjection,
   formatCoordinates,
+  interpolateCoordAtDistanceKm,
   projectChainsToScreen,
   projectToScreen,
   screenToGeo,
   zoomAtPoint,
   type CameraTransform,
+  type ScaleBarSpec,
 } from '../engine/projection';
 import {
   buildProjectedCableGeometry,
   hitTestCables,
+  hitTestFaults,
   hitTestStations,
   type ProjectedCableGeometry,
+  type ProjectedFaultNode,
   type ProjectedStationNode,
 } from '../engine/hitTest';
 
 export interface CameraTargetRequest {
   id: number;
-  kind: 'point' | 'bounds' | 'reset';
+  kind: 'point' | 'bounds' | 'reset' | 'zoomDelta';
   lonLat?: [number, number];
   zoom?: number;
+  zoomFactor?: number;
   waypoints?: [number, number][];
 }
 
@@ -46,15 +65,20 @@ interface SubseaCanvasProps {
   atlasFilter: AtlasFilter;
   onFilterChange: (filter: AtlasFilter) => void;
   simulatedPath: OpticalPathResult | null;
+  failoverBaselinePath: OpticalPathResult | null;
   focusedFault: FaultEvent | null;
+  onSelectFaultPin: (fault: FaultEvent) => void;
   onClearFaultFocus: () => void;
   cameraRequest: CameraTargetRequest | null;
+  projectionPreset: ProjectionPreset;
+  onProjectionPresetChange: (preset: ProjectionPreset) => void;
+  scrubDistanceKm: number | null;
+  rightInsetPx: number;
   isMobile: boolean;
   isTablet: boolean;
   prefersReducedMotion: boolean;
 }
 
-// Convert 110m land topology once at module initialization
 const LAND_110M_GEO: GeoPermissibleObjects = feature(
   land110mRaw as unknown as Topology<{ land: GeometryCollection }>,
   (land110mRaw as unknown as Topology<{ land: GeometryCollection }>).objects.land
@@ -62,16 +86,100 @@ const LAND_110M_GEO: GeoPermissibleObjects = feature(
 
 const GRATICULE_15 = geoGraticule().step([15, 15])();
 
-// Precompute geodesic polyline chains for every cable once at module load
+const ACTIVE_FAULTS = FAULT_EVENTS.filter((f) => f.status !== 'REPAIRED');
+const FAULT_BY_ID = new Map<string, FaultEvent>(FAULT_EVENTS.map((f) => [f.id, f]));
+
+// Precompute geodesic polyline chains for every cable (main trunk + all branches)
 const CABLE_CHAINS = new Map<string, [number, number][][]>(
-  SUBSEA_CABLES.map((cable) => [cable.id, buildGeodesicChains(cable.waypoints, 4)])
+  SUBSEA_CABLES.map((cable) => {
+    const allRaw = getCableAllWaypointChains(cable);
+    const densified: [number, number][][] = [];
+    for (const wp of allRaw) {
+      for (const c of buildGeodesicChains(wp, 4)) {
+        densified.push(c);
+      }
+    }
+    return [cable.id, densified];
+  })
+);
+
+// Precompute tectonic ridge/trench chains
+const TECTONIC_CHAINS = TECTONIC_FEATURES.map((feat) => ({
+  feature: feat,
+  chains: buildGeodesicChains(feat.waypoints, 3),
+}));
+
+// Collect all offshore branching units across cables
+const ALL_BRANCHING_UNITS = SUBSEA_CABLES.flatMap((cable) =>
+  (cable.branches ?? []).map((br) => ({
+    id: br.id,
+    cableId: cable.id,
+    coords: br.branchingUnitCoords,
+  }))
 );
 
 interface HoverTarget {
-  type: 'cable' | 'station';
+  type: 'cable' | 'station' | 'fault';
   id: string;
   x: number;
   y: number;
+}
+
+function drawPolylineChains(
+  ctx: CanvasRenderingContext2D,
+  chains: [number, number][][]
+): void {
+  ctx.beginPath();
+  for (const chain of chains) {
+    const first = chain[0];
+    if (!first) continue;
+    ctx.moveTo(first[0], first[1]);
+    for (let i = 1; i < chain.length; i++) {
+      const pt = chain[i];
+      if (pt) ctx.lineTo(pt[0], pt[1]);
+    }
+  }
+}
+
+/**
+ * Draw subtle perpendicular hairline ticks representing submerged EDFA repeaters (~80 km intervals)
+ * along a selected cable at high zoom (>= 3.0x).
+ */
+function drawRepeaterTicks(
+  ctx: CanvasRenderingContext2D,
+  chains: [number, number][][],
+  spacingPx = 22
+): void {
+  ctx.beginPath();
+  for (const chain of chains) {
+    let accum = spacingPx * 0.5;
+    for (let i = 0; i < chain.length - 1; i++) {
+      const a = chain[i];
+      const b = chain[i + 1];
+      if (!a || !b) continue;
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const segLen = Math.hypot(dx, dy);
+      if (segLen < 0.5) continue;
+
+      const nx = -dy / segLen;
+      const ny = dx / segLen;
+
+      let distAlong = accum;
+      while (distAlong <= segLen) {
+        const t = distAlong / segLen;
+        const px = a[0] + dx * t;
+        const py = a[1] + dy * t;
+        ctx.moveTo(px - nx * 2.5, py - ny * 2.5);
+        ctx.lineTo(px + nx * 2.5, py + ny * 2.5);
+        distAlong += spacingPx;
+      }
+      accum = distAlong - segLen;
+    }
+  }
+  ctx.strokeStyle = 'rgba(255, 176, 136, 0.55)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
 }
 
 export function SubseaCanvas({
@@ -80,26 +188,45 @@ export function SubseaCanvas({
   atlasFilter,
   onFilterChange,
   simulatedPath,
+  failoverBaselinePath,
   focusedFault,
+  onSelectFaultPin,
   onClearFaultFocus,
   cameraRequest,
+  projectionPreset,
+  onProjectionPresetChange,
+  scrubDistanceKm,
+  rightInsetPx,
   isMobile,
   isTablet,
   prefersReducedMotion,
 }: SubseaCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
 
   const [size, setSize] = useState<{ width: number; height: number }>({
     width: 1200,
     height: 760,
   });
   const [zoomReadout, setZoomReadout] = useState(1.0);
+  const [scaleBar, setScaleBar] = useState<ScaleBarSpec>({
+    widthPx: 64,
+    labelKm: '2,000 km',
+  });
   const [cursorCoords, setCursorCoords] = useState<[number, number] | null>(null);
   const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
   const [land50mGeo, setLand50mGeo] = useState<GeoPermissibleObjects | null>(null);
+  const [layersOpen, setLayersOpen] = useState(false);
+  const [layers, setLayers] = useState<CanvasLayerVisibility>({
+    graticule: true,
+    tectonics: true,
+    labels: true,
+    faultPins: true,
+    crosshair: true,
+  });
 
-  // Mutable animation & interaction state kept in refs to avoid React re-renders during 60fps gestures
+  // Mutable camera, gesture, inertia & cache state kept in refs for zero-overhead 60fps
   const transformRef = useRef<CameraTransform>(INITIAL_TRANSFORM);
   const flyTargetRef = useRef<{
     start: CameraTransform;
@@ -107,6 +234,7 @@ export function SubseaCanvas({
     startTime: number;
     durationMs: number;
   } | null>(null);
+  const velocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
   const isInteractingRef = useRef(false);
   const dragStateRef = useRef<{
     active: boolean;
@@ -114,6 +242,7 @@ export function SubseaCanvas({
     startY: number;
     lastX: number;
     lastY: number;
+    lastMoveTime: number;
     moved: boolean;
   }>({
     active: false,
@@ -121,6 +250,7 @@ export function SubseaCanvas({
     startY: 0,
     lastX: 0,
     lastY: 0,
+    lastMoveTime: 0,
     moved: false,
   });
   const pinchStateRef = useRef<{
@@ -134,28 +264,54 @@ export function SubseaCanvas({
     lastMidX: 0,
     lastMidY: 0,
   });
+  const lastTapRef = useRef<{ time: number; x: number; y: number }>({
+    time: 0,
+    x: 0,
+    y: 0,
+  });
+  const pointerScreenRef = useRef<{ x: number; y: number } | null>(null);
 
   const hoveredCableRef = useRef<string | null>(null);
   const hoveredStationRef = useRef<string | null>(null);
+  const hoveredFaultRef = useRef<string | null>(null);
+
+  const baseCacheKeyRef = useRef<string>('');
   const projectedCablesRef = useRef<ProjectedCableGeometry[]>([]);
   const projectedStationsRef = useRef<ProjectedStationNode[]>([]);
+  const projectedFaultsRef = useRef<ProjectedFaultNode[]>([]);
+  const cableScreenChainsMapRef = useRef<Map<string, [number, number][][]>>(new Map());
   const rafIdRef = useRef<number | null>(null);
   const loading50mRef = useRef(false);
 
+  const centerLon = projectionPreset === 'pacific' ? 180 : 0;
+
   const projection = useMemo(
-    () => createBaseProjection(size.width, size.height),
-    [size.width, size.height]
+    () => createBaseProjection(size.width, size.height, centerLon),
+    [size.width, size.height, centerLon]
   );
 
-  // Precompute geodesic chains for active simulated path
+  // Precompute geodesic chains for active simulated path + failover baseline + great-circle arc
   const simulatedChains = useMemo(() => {
     if (!simulatedPath) return [];
     const out: [number, number][][] = [];
     for (const seg of simulatedPath.routeWaypoints) {
-      const chains = buildGeodesicChains(seg, 5);
-      for (const c of chains) out.push(c);
+      for (const c of buildGeodesicChains(seg, 5)) out.push(c);
     }
     return out;
+  }, [simulatedPath]);
+
+  const failoverChains = useMemo(() => {
+    if (!failoverBaselinePath) return [];
+    const out: [number, number][][] = [];
+    for (const seg of failoverBaselinePath.routeWaypoints) {
+      for (const c of buildGeodesicChains(seg, 4)) out.push(c);
+    }
+    return out;
+  }, [failoverBaselinePath]);
+
+  const greatCircleChains = useMemo(() => {
+    if (!simulatedPath) return [];
+    return [simulatedPath.greatCircleWaypoints];
   }, [simulatedPath]);
 
   const visibleCables = useMemo(() => {
@@ -166,16 +322,25 @@ export function SubseaCanvas({
     return SUBSEA_CABLES.filter((c) => c.status === 'FAULT' || c.status === 'DEGRADED');
   }, [atlasFilter]);
 
-  // Lazy-load 50m high-resolution landmasses once user zooms past 2.0x
+  // Bi-directional bathymetry scrub coordinate on selected cable
+  const scrubCoord = useMemo<[number, number] | null>(() => {
+    if (scrubDistanceKm === null || selection?.type !== 'cable') return null;
+    const cable = CABLE_BY_ID.get(selection.id);
+    if (!cable) return null;
+    return interpolateCoordAtDistanceKm(cable.waypoints, scrubDistanceKm, cable.lengthKm);
+  }, [scrubDistanceKm, selection]);
+
+  // Fetch immutable static 50m TopoJSON asset on demand when zooming past 2.0x
   const maybeLoad50mLand = useCallback(
     (k: number) => {
       if (k >= 2.0 && !land50mGeo && !loading50mRef.current) {
         loading50mRef.current = true;
-        void import('world-atlas/land-50m.json')
-          .then((mod) => {
-            const topo = (mod.default ?? mod) as unknown as Topology<{
-              land: GeometryCollection;
-            }>;
+        void fetch('/assets/geo/land-50m.json')
+          .then((res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.json();
+          })
+          .then((topo: Topology<{ land: GeometryCollection }>) => {
             const geo = feature(topo, topo.objects.land) as unknown as GeoPermissibleObjects;
             setLand50mGeo(geo);
           })
@@ -208,12 +373,12 @@ export function SubseaCanvas({
     return () => observer.disconnect();
   }, []);
 
-  // Re-clamp transform when viewport resizes
+  // Re-clamp transform & update scale bar when viewport or projection rotates
   useEffect(() => {
     transformRef.current = clampTransform(transformRef.current, size.width, size.height);
-  }, [size.width, size.height]);
+    setScaleBar(computeScaleBar(projection, transformRef.current, size.width, size.height));
+  }, [size.width, size.height, projection]);
 
-  // Determine whether continuous pulse animation is required
   const hasAnimatedOverlay = Boolean(
     !prefersReducedMotion &&
       (selection?.type === 'cable' ||
@@ -231,7 +396,13 @@ export function SubseaCanvas({
     });
   }, []);
 
-  // Main Canvas draw routine
+  const syncHudScale = useCallback(() => {
+    const t = transformRef.current;
+    setZoomReadout(Number(t.k.toFixed(1)));
+    setScaleBar(computeScaleBar(projection, t, size.width, size.height));
+  }, [projection, size.width, size.height]);
+
+  // Main two-layer Canvas draw loop
   useEffect(() => {
     const drawFrame = (timestamp: number) => {
       const canvas = canvasRef.current;
@@ -239,12 +410,11 @@ export function SubseaCanvas({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Advance active fly-to camera animation
+      // 1. Advance fly-to camera interpolation or pan inertia
       let animatingCamera = false;
       const fly = flyTargetRef.current;
       if (fly) {
         const rawT = Math.min(1, (timestamp - fly.startTime) / fly.durationMs);
-        // Deceleration curve cubic-bezier(0.16, 1, 0.3, 1) approximation
         const ease = 1 - Math.pow(1 - rawT, 4);
         transformRef.current = clampTransform(
           {
@@ -260,8 +430,28 @@ export function SubseaCanvas({
           animatingCamera = true;
         } else {
           flyTargetRef.current = null;
-          setZoomReadout(Number(transformRef.current.k.toFixed(1)));
+          syncHudScale();
         }
+      } else if (
+        !prefersReducedMotion &&
+        !isInteractingRef.current &&
+        (Math.abs(velocityRef.current.vx) > 0.15 || Math.abs(velocityRef.current.vy) > 0.15)
+      ) {
+        transformRef.current = clampTransform(
+          {
+            k: transformRef.current.k,
+            tx: transformRef.current.tx + velocityRef.current.vx,
+            ty: transformRef.current.ty + velocityRef.current.vy,
+          },
+          size.width,
+          size.height
+        );
+        velocityRef.current.vx *= 0.9;
+        velocityRef.current.vy *= 0.9;
+        animatingCamera = true;
+      } else {
+        velocityRef.current.vx = 0;
+        velocityRef.current.vy = 0;
       }
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -274,189 +464,333 @@ export function SubseaCanvas({
 
       const t = transformRef.current;
       const stride = isMobile && isInteractingRef.current ? 2 : 1;
-
-      ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      // 1. Ocean Floor
-      ctx.fillStyle = '#09090B';
-      ctx.fillRect(0, 0, size.width, size.height);
-
-      // 2. Transformed Map Base Layer (Graticule + Landmasses)
-      ctx.save();
-      ctx.translate(t.tx, t.ty);
-      ctx.scale(t.k, t.k);
-
-      const pathGen = geoPath(projection, ctx);
-
-      // Sphere border
-      ctx.beginPath();
-      pathGen({ type: 'Sphere' });
-      ctx.strokeStyle = '#18181F';
-      ctx.lineWidth = 1 / t.k;
-      ctx.stroke();
-
-      // 15° Graticule Grid
-      ctx.beginPath();
-      pathGen(GRATICULE_15);
-      ctx.strokeStyle = '#131318';
-      ctx.lineWidth = 1 / t.k;
-      ctx.stroke();
-
-      // Landmasses (LOD switch 110m -> 50m at k >= 2.0)
-      const activeLand = t.k >= 2.0 && land50mGeo ? land50mGeo : LAND_110M_GEO;
-      ctx.beginPath();
-      pathGen(activeLand);
-      ctx.fillStyle = '#111114';
-      ctx.fill();
-      ctx.strokeStyle = '#222228';
-      ctx.lineWidth = 1 / t.k;
-      ctx.stroke();
-
-      ctx.restore();
-
-      // 3. Project & Render Subsea Cables in Screen Space (crisp pixel line widths)
+      const use50m = t.k >= 2.0 && land50mGeo !== null;
       const selectedCableId = selection?.type === 'cable' ? selection.id : null;
       const selectedStationId = selection?.type === 'station' ? selection.id : null;
-      const selectedStation = selectedStationId ? STATION_BY_ID.get(selectedStationId) : null;
-      const stationConnectedSet = new Set(selectedStation?.connectedCableIds ?? []);
-      const simulatedCableSet = new Set(simulatedPath?.highlightedCableIds ?? []);
 
-      const nextProjectedCables: ProjectedCableGeometry[] = [];
-      let selectedChainsToDraw: [number, number][][] | null = null;
+      // 2. Rebuild Offscreen Static Base Canvas + Cached Projections ONLY when camera/filters/layers change
+      const baseKey = [
+        targetW,
+        targetH,
+        t.k.toFixed(4),
+        t.tx.toFixed(2),
+        t.ty.toFixed(2),
+        centerLon,
+        atlasFilter,
+        use50m ? '50m' : '110m',
+        stride,
+        layers.graticule ? 1 : 0,
+        layers.tectonics ? 1 : 0,
+        selectedCableId ?? '',
+        selectedStationId ?? '',
+        simulatedPath ? `${simulatedPath.originId}:${simulatedPath.destinationId}` : '',
+      ].join('|');
+
+      if (baseCacheKeyRef.current !== baseKey) {
+        baseCacheKeyRef.current = baseKey;
+        if (!offscreenRef.current) {
+          offscreenRef.current = document.createElement('canvas');
+        }
+        const off = offscreenRef.current;
+        if (off.width !== targetW || off.height !== targetH) {
+          off.width = targetW;
+          off.height = targetH;
+        }
+        const bctx = off.getContext('2d');
+        if (bctx) {
+          bctx.save();
+          bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+          // Ocean Floor
+          bctx.fillStyle = '#09090B';
+          bctx.fillRect(0, 0, size.width, size.height);
+
+          // Transformed Map Base Layer
+          bctx.save();
+          bctx.translate(t.tx, t.ty);
+          bctx.scale(t.k, t.k);
+
+          const pathGen = geoPath(projection, bctx);
+
+          // Sphere Outline
+          bctx.beginPath();
+          pathGen({ type: 'Sphere' });
+          bctx.strokeStyle = '#18181F';
+          bctx.lineWidth = 1 / t.k;
+          bctx.stroke();
+
+          // 15° Graticule
+          if (layers.graticule) {
+            bctx.beginPath();
+            pathGen(GRATICULE_15);
+            bctx.strokeStyle = '#131318';
+            bctx.lineWidth = 1 / t.k;
+            bctx.stroke();
+          }
+
+          // Landmasses (110m -> 50m LOD)
+          const activeLand = use50m && land50mGeo ? land50mGeo : LAND_110M_GEO;
+          bctx.beginPath();
+          pathGen(activeLand);
+          bctx.fillStyle = '#111114';
+          bctx.fill();
+          bctx.strokeStyle = '#222228';
+          bctx.lineWidth = 1 / t.k;
+          bctx.stroke();
+
+          bctx.restore();
+
+          // Tectonic Ridges & Trenches Context Layer
+          if (layers.tectonics) {
+            bctx.save();
+            bctx.strokeStyle = '#1A1A24';
+            bctx.lineWidth = 1;
+            bctx.setLineDash([3, 4]);
+            for (const entry of TECTONIC_CHAINS) {
+              const sc = projectChainsToScreen(projection, t, entry.chains, size.width, stride);
+              drawPolylineChains(bctx, sc);
+              bctx.stroke();
+
+              // Subtle tectonic micro-labels at zoom >= 2.0x
+              if (t.k >= 2.0 && sc[0]) {
+                const midPt = sc[0][Math.floor(sc[0].length / 2)];
+                if (
+                  midPt &&
+                  midPt[0] > 20 &&
+                  midPt[0] < size.width - 100 &&
+                  midPt[1] > 20 &&
+                  midPt[1] < size.height - 20
+                ) {
+                  bctx.font = '400 8.5px "JetBrains Mono Variable", "JetBrains Mono", monospace';
+                  bctx.fillStyle = '#343442';
+                  bctx.fillText(entry.feature.name, midPt[0] + 6, midPt[1]);
+                }
+              }
+            }
+            bctx.setLineDash([]);
+            bctx.restore();
+          }
+
+          // Project & Cache All Visible Cables + Draw Inactive Cables onto Base Layer
+          const selectedStation = selectedStationId ? STATION_BY_ID.get(selectedStationId) : null;
+          const stationConnectedSet = new Set(selectedStation?.connectedCableIds ?? []);
+          const simulatedCableSet = new Set(simulatedPath?.highlightedCableIds ?? []);
+
+          const nextProjectedCables: ProjectedCableGeometry[] = [];
+          const screenMap = new Map<string, [number, number][][]>();
+
+          bctx.lineCap = 'round';
+          bctx.lineJoin = 'round';
+
+          for (const cable of visibleCables) {
+            const rawChains = CABLE_CHAINS.get(cable.id);
+            if (!rawChains) continue;
+            const screenChains = projectChainsToScreen(projection, t, rawChains, size.width, stride);
+            screenMap.set(cable.id, screenChains);
+            nextProjectedCables.push(buildProjectedCableGeometry(cable.id, screenChains));
+
+            if (cable.id === selectedCableId) continue;
+
+            drawPolylineChains(bctx, screenChains);
+            if (stationConnectedSet.has(cable.id)) {
+              bctx.strokeStyle = 'rgba(255, 85, 0, 0.72)';
+              bctx.lineWidth = 1.85;
+            } else if (simulatedCableSet.has(cable.id)) {
+              bctx.strokeStyle = 'rgba(255, 85, 0, 0.28)';
+              bctx.lineWidth = 1.5;
+            } else if (cable.status === 'FAULT') {
+              bctx.strokeStyle = 'rgba(239, 68, 68, 0.65)';
+              bctx.lineWidth = 1.5;
+            } else if (cable.status === 'DEGRADED') {
+              bctx.strokeStyle = 'rgba(234, 179, 8, 0.45)';
+              bctx.lineWidth = 1.35;
+            } else if (cable.status === 'PLANNED') {
+              bctx.strokeStyle = 'rgba(99, 102, 241, 0.48)';
+              bctx.lineWidth = 1.25;
+              bctx.setLineDash([4, 4]);
+            } else {
+              bctx.strokeStyle = '#2D2D38';
+              bctx.lineWidth = 1.25;
+            }
+            bctx.stroke();
+            bctx.setLineDash([]);
+          }
+
+          projectedCablesRef.current = nextProjectedCables;
+          cableScreenChainsMapRef.current = screenMap;
+
+          // Cache Projected Station Nodes
+          const nextStations: ProjectedStationNode[] = [];
+          for (const station of LANDING_STATIONS) {
+            const pt = projectToScreen(projection, t, station.coordinates);
+            if (!pt) continue;
+            if (pt[0] < -20 || pt[0] > size.width + 20 || pt[1] < -20 || pt[1] > size.height + 20) {
+              continue;
+            }
+            nextStations.push({
+              stationId: station.id,
+              x: pt[0],
+              y: pt[1],
+              isExchangeHub: station.isExchangeHub,
+            });
+          }
+          projectedStationsRef.current = nextStations;
+
+          // Cache Projected Active Fault Pin Nodes
+          const nextFaults: ProjectedFaultNode[] = [];
+          for (const flt of ACTIVE_FAULTS) {
+            const pt = projectToScreen(projection, t, flt.coordinates);
+            if (!pt) continue;
+            if (pt[0] < -20 || pt[0] > size.width + 20 || pt[1] < -20 || pt[1] > size.height + 20) {
+              continue;
+            }
+            nextFaults.push({ faultId: flt.id, x: pt[0], y: pt[1] });
+          }
+          projectedFaultsRef.current = nextFaults;
+
+          bctx.restore();
+        }
+      }
+
+      // 3. Blit Cached Offscreen Base Canvas in a single fast GPU drawImage
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (offscreenRef.current) {
+        ctx.drawImage(offscreenRef.current, 0, 0, size.width, size.height);
+      } else {
+        ctx.fillStyle = '#09090B';
+        ctx.fillRect(0, 0, size.width, size.height);
+      }
+
+      // 4. Optional Subtle Desktop Instrument Crosshair
+      if (!isMobile && layers.crosshair && pointerScreenRef.current && !dragStateRef.current.active) {
+        const { x: cx, y: cy } = pointerScreenRef.current;
+        ctx.strokeStyle = 'rgba(242, 242, 245, 0.045)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(cx) + 0.5, 0);
+        ctx.lineTo(Math.round(cx) + 0.5, size.height);
+        ctx.moveTo(0, Math.round(cy) + 0.5);
+        ctx.lineTo(size.width, Math.round(cy) + 0.5);
+        ctx.stroke();
+      }
 
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      for (const cable of visibleCables) {
-        const rawChains = CABLE_CHAINS.get(cable.id);
-        if (!rawChains) continue;
-        const screenChains = projectChainsToScreen(projection, t, rawChains, size.width, stride);
-        nextProjectedCables.push(buildProjectedCableGeometry(cable.id, screenChains));
-
-        const isSelected = cable.id === selectedCableId;
-        const isHovered = cable.id === hoveredCableRef.current;
-        const isStationLinked = stationConnectedSet.has(cable.id);
-        const isInSim = simulatedCableSet.has(cable.id);
-
-        if (isSelected) {
-          selectedChainsToDraw = screenChains;
-          continue;
-        }
-
-        ctx.beginPath();
-        for (const chain of screenChains) {
-          const first = chain[0];
-          if (!first) continue;
-          ctx.moveTo(first[0], first[1]);
-          for (let i = 1; i < chain.length; i++) {
-            const pt = chain[i];
-            if (pt) ctx.lineTo(pt[0], pt[1]);
-          }
-        }
-
-        if (isStationLinked) {
-          ctx.strokeStyle = 'rgba(255, 85, 0, 0.72)';
-          ctx.lineWidth = 1.85;
-        } else if (isHovered) {
+      // 5. Hovered Cable Dynamic Highlight
+      if (hoveredCableRef.current && hoveredCableRef.current !== selectedCableId) {
+        const hoverChains = cableScreenChainsMapRef.current.get(hoveredCableRef.current);
+        if (hoverChains) {
+          drawPolylineChains(ctx, hoverChains);
           ctx.strokeStyle = '#6E6E80';
-          ctx.lineWidth = 1.85;
-        } else if (isInSim) {
-          ctx.strokeStyle = 'rgba(255, 85, 0, 0.35)';
-          ctx.lineWidth = 1.5;
-        } else if (cable.status === 'FAULT') {
-          ctx.strokeStyle = 'rgba(239, 68, 68, 0.65)';
-          ctx.lineWidth = 1.5;
-        } else if (cable.status === 'DEGRADED') {
-          ctx.strokeStyle = 'rgba(234, 179, 8, 0.45)';
-          ctx.lineWidth = 1.35;
-        } else if (cable.status === 'PLANNED') {
-          ctx.strokeStyle = 'rgba(99, 102, 241, 0.48)';
-          ctx.lineWidth = 1.25;
-          ctx.setLineDash([4, 4]);
-        } else {
-          ctx.strokeStyle = '#2D2D38';
-          ctx.lineWidth = 1.25;
+          ctx.lineWidth = 1.9;
+          ctx.stroke();
         }
-
-        ctx.stroke();
-        ctx.setLineDash([]);
       }
 
-      projectedCablesRef.current = nextProjectedCables;
-
-      // 4. Render Active Simulated Optical Path (#FF5500 + directional pulse)
-      if (simulatedPath && simulatedChains.length > 0) {
-        const screenSimChains = projectChainsToScreen(
-          projection,
-          t,
-          simulatedChains,
-          size.width,
-          stride
-        );
-        ctx.beginPath();
-        for (const chain of screenSimChains) {
-          const first = chain[0];
-          if (!first) continue;
-          ctx.moveTo(first[0], first[1]);
-          for (let i = 1; i < chain.length; i++) {
-            const pt = chain[i];
-            if (pt) ctx.lineTo(pt[0], pt[1]);
-          }
-        }
-        ctx.strokeStyle = '#FF5500';
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-
-        if (!prefersReducedMotion) {
-          const dashOffset = -((timestamp * 0.045) % 36);
-          ctx.strokeStyle = '#FFB088';
-          ctx.lineWidth = 2.0;
-          ctx.setLineDash([10, 26]);
-          ctx.lineDashOffset = dashOffset;
+      // 6. Simulated Path: Great-Circle Baseline + Failover Comparison + Active Optical Route
+      if (simulatedPath) {
+        // Great-circle geodesic reference arc (dashed #32323C)
+        const gcScreen = projectChainsToScreen(projection, t, greatCircleChains, size.width, 1);
+        if (gcScreen.length > 0) {
+          drawPolylineChains(ctx, gcScreen);
+          ctx.strokeStyle = '#383846';
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([3, 5]);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.lineDashOffset = 0;
         }
-      }
 
-      // 5. Render Selected Cable on Top (#FF5500 + directional optical pulse)
-      if (selectedChainsToDraw && selectedChainsToDraw.length > 0) {
-        ctx.beginPath();
-        for (const chain of selectedChainsToDraw) {
-          const first = chain[0];
-          if (!first) continue;
-          ctx.moveTo(first[0], first[1]);
-          for (let i = 1; i < chain.length; i++) {
-            const pt = chain[i];
-            if (pt) ctx.lineTo(pt[0], pt[1]);
-          }
-        }
-        ctx.strokeStyle = '#FF5500';
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-
-        if (!prefersReducedMotion) {
-          const dashOffset = -((timestamp * 0.04) % 34);
-          ctx.strokeStyle = '#FFB088';
-          ctx.lineWidth = 1.75;
-          ctx.setLineDash([8, 26]);
-          ctx.lineDashOffset = dashOffset;
+        // Severed / Baseline failover comparison route (dashed #EF4444)
+        if (failoverBaselinePath && failoverChains.length > 0) {
+          const failScreen = projectChainsToScreen(projection, t, failoverChains, size.width, stride);
+          drawPolylineChains(ctx, failScreen);
+          ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 5]);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.lineDashOffset = 0;
+        }
+
+        // Active Simulated Optical Route (#FF5500 + directional pulse)
+        if (simulatedChains.length > 0) {
+          const simScreen = projectChainsToScreen(projection, t, simulatedChains, size.width, stride);
+          drawPolylineChains(ctx, simScreen);
+          ctx.strokeStyle = '#FF5500';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+
+          if (!prefersReducedMotion) {
+            const dashOffset = -((timestamp * 0.045) % 36);
+            ctx.strokeStyle = '#FFB088';
+            ctx.lineWidth = 2.0;
+            ctx.setLineDash([10, 26]);
+            ctx.lineDashOffset = dashOffset;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.lineDashOffset = 0;
+          }
         }
       }
 
-      // 6. Render Landing Station Nodes & Zoom-Dependent Decluttered Labels
+      // 7. Selected Cable (#FF5500 + directional pulse + high-zoom EDFA repeater ticks)
+      if (selectedCableId) {
+        const selChains = cableScreenChainsMapRef.current.get(selectedCableId);
+        if (selChains && selChains.length > 0) {
+          drawPolylineChains(ctx, selChains);
+          ctx.strokeStyle = '#FF5500';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+
+          if (t.k >= 3.0) {
+            drawRepeaterTicks(ctx, selChains, 22);
+          }
+
+          if (!prefersReducedMotion) {
+            const dashOffset = -((timestamp * 0.04) % 34);
+            ctx.strokeStyle = '#FFB088';
+            ctx.lineWidth = 1.75;
+            ctx.setLineDash([8, 26]);
+            ctx.lineDashOffset = dashOffset;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.lineDashOffset = 0;
+          }
+        }
+      }
+
+      // 8. Offshore Branching Unit (BU) Hollow Diamond Markers
+      for (const bu of ALL_BRANCHING_UNITS) {
+        const pt = projectToScreen(projection, t, bu.coords);
+        if (!pt) continue;
+        const [bx, by] = pt;
+        if (bx < -10 || bx > size.width + 10 || by < -10 || by > size.height + 10) continue;
+        const activeBu =
+          bu.cableId === selectedCableId ||
+          Boolean(simulatedPath?.highlightedCableIds.includes(bu.cableId));
+
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = '#09090B';
+        ctx.fillRect(-2.5, -2.5, 5, 5);
+        ctx.strokeStyle = activeBu ? '#FF5500' : '#585866';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(-2.5, -2.5, 5, 5);
+        ctx.restore();
+      }
+
+      // 9. Landing Station Nodes & Decluttered Labels
       const selectedCable = selectedCableId ? CABLE_BY_ID.get(selectedCableId) : null;
-      const activeCableStations = new Set(selectedCable?.landingStationIds ?? []);
+      const activeCableStations = new Set(
+        selectedCable ? getCableAllStationIds(selectedCable) : []
+      );
       const simStationSet = new Set(simulatedPath?.transitStationIds ?? []);
       const simEndpointSet = new Set(
         simulatedPath ? [simulatedPath.originId, simulatedPath.destinationId] : []
       );
 
-      const nextProjectedStations: ProjectedStationNode[] = [];
       const labelCandidates: Array<{
         text: string;
         x: number;
@@ -465,20 +799,10 @@ export function SubseaCanvas({
         active: boolean;
       }> = [];
 
-      for (const station of LANDING_STATIONS) {
-        const pt = projectToScreen(projection, t, station.coordinates);
-        if (!pt) continue;
-        const [sx, sy] = pt;
-        if (sx < -20 || sx > size.width + 20 || sy < -20 || sy > size.height + 20) {
-          continue;
-        }
-
-        nextProjectedStations.push({
-          stationId: station.id,
-          x: sx,
-          y: sy,
-          isExchangeHub: station.isExchangeHub,
-        });
+      for (const node of projectedStationsRef.current) {
+        const station = STATION_BY_ID.get(node.stationId);
+        if (!station) continue;
+        const { x: sx, y: sy } = node;
 
         const isSelectedSt = station.id === selectedStationId;
         const isHoveredSt = station.id === hoveredStationRef.current;
@@ -508,70 +832,112 @@ export function SubseaCanvas({
           ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3);
         }
 
-        // Priority scoring for decluttered station labels
-        let priority = 0;
-        if (isSelectedSt || isSimEndpoint) priority = 100;
-        else if (isHoveredSt || isOnSelectedCable || isSimTransit) priority = 80;
-        else if (station.isExchangeHub) priority = 50;
-        else if (t.k >= 1.8) priority = 20;
+        if (layers.labels) {
+          let priority = 0;
+          if (isSelectedSt || isSimEndpoint) priority = 100;
+          else if (isHoveredSt || isOnSelectedCable || isSimTransit) priority = 80;
+          else if (station.isExchangeHub) priority = 50;
+          else if (t.k >= 1.8) priority = 20;
 
-        if (priority > 0) {
-          labelCandidates.push({
-            text: station.city.toUpperCase(),
-            x: sx,
-            y: sy,
-            priority,
-            active: isHighlighted,
-          });
-        }
-      }
-
-      projectedStationsRef.current = nextProjectedStations;
-
-      // Greedy screen-space AABB collision decluttering for labels
-      labelCandidates.sort((a, b) => b.priority - a.priority);
-      const placedBoxes: Array<[number, number, number, number]> = [];
-      ctx.font = '500 9.5px "JetBrains Mono Variable", "JetBrains Mono", monospace';
-      ctx.textBaseline = 'middle';
-
-      for (const lbl of labelCandidates) {
-        const textW = ctx.measureText(lbl.text).width;
-        const padX = 4;
-        const padY = 2;
-        const lx = lbl.x + 7;
-        const ly = lbl.y;
-        const box: [number, number, number, number] = [
-          lx - padX,
-          ly - 6 - padY,
-          lx + textW + padX,
-          ly + 6 + padY,
-        ];
-
-        // Keep labels inside viewport bounds
-        if (box[2] > size.width - 8 || box[1] < 8 || box[3] > size.height - 8) {
-          continue;
-        }
-
-        let collides = false;
-        for (const existing of placedBoxes) {
-          if (
-            box[0] < existing[2] &&
-            box[2] > existing[0] &&
-            box[1] < existing[3] &&
-            box[3] > existing[1]
-          ) {
-            collides = true;
-            break;
+          if (priority > 0) {
+            labelCandidates.push({
+              text: station.city.toUpperCase(),
+              x: sx,
+              y: sy,
+              priority,
+              active: isHighlighted,
+            });
           }
         }
-        if (collides) continue;
-
-        placedBoxes.push(box);
-        ctx.fillStyle = lbl.active ? '#F2F2F5' : '#9494A3';
-        ctx.fillText(lbl.text, lx, ly);
       }
 
-      // 7. Focused Fault Reticle (#EF4444)
+      if (layers.labels && labelCandidates.length > 0) {
+        labelCandidates.sort((a, b) => b.priority - a.priority);
+        const placedBoxes: Array<[number, number, number, number]> = [];
+        ctx.font = '500 9.5px "JetBrains Mono Variable", "JetBrains Mono", monospace';
+        ctx.textBaseline = 'middle';
+        const maxLabelRight = size.width - rightInsetPx - 8;
+
+        for (const lbl of labelCandidates) {
+          const textW = ctx.measureText(lbl.text).width;
+          const lx = lbl.x + 7;
+          const ly = lbl.y;
+          const box: [number, number, number, number] = [
+            lx - 4,
+            ly - 8,
+            lx + textW + 4,
+            ly + 8,
+          ];
+
+          if (box[2] > maxLabelRight || box[1] < 8 || box[3] > size.height - 8) {
+            continue;
+          }
+
+          let collides = false;
+          for (const existing of placedBoxes) {
+            if (
+              box[0] < existing[2] &&
+              box[2] > existing[0] &&
+              box[1] < existing[3] &&
+              box[3] > existing[1]
+            ) {
+              collides = true;
+              break;
+            }
+          }
+          if (collides) continue;
+
+          placedBoxes.push(box);
+          ctx.fillStyle = lbl.active ? '#F2F2F5' : '#9494A3';
+          ctx.fillText(lbl.text, lx, ly);
+        }
+      }
+
+      // 10. Persistent Active Fault Diamond Markers
+      if (layers.faultPins) {
+        for (const fNode of projectedFaultsRef.current) {
+          if (focusedFault && fNode.faultId === focusedFault.id) continue;
+          const isHoveredFault = hoveredFaultRef.current === fNode.faultId;
+          ctx.save();
+          ctx.translate(fNode.x, fNode.y);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = isHoveredFault ? '#EF4444' : 'rgba(239, 68, 68, 0.25)';
+          ctx.fillRect(-3.5, -3.5, 7, 7);
+          ctx.strokeStyle = '#EF4444';
+          ctx.lineWidth = 1.25;
+          ctx.strokeRect(-3.5, -3.5, 7, 7);
+          ctx.restore();
+        }
+      }
+
+      // 11. Bathymetry Scrub Live Distance Locator Marker on Cable
+      if (scrubCoord && scrubDistanceKm !== null) {
+        const sp = projectToScreen(projection, t, scrubCoord);
+        if (sp) {
+          const [sx, sy] = sp;
+          ctx.strokeStyle = '#F2F2F5';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(sx - 5, sy - 5, 10, 10);
+          ctx.fillStyle = '#FF5500';
+          ctx.fillRect(sx - 2.5, sy - 2.5, 5, 5);
+
+          const tag = `${Math.round(scrubDistanceKm).toLocaleString()} KM`;
+          ctx.font = '500 9.5px "JetBrains Mono Variable", "JetBrains Mono", monospace';
+          const tw = ctx.measureText(tag).width;
+          const bx = Math.min(size.width - rightInsetPx - tw - 16, Math.max(8, sx + 10));
+          const by = Math.max(10, sy - 18);
+          ctx.fillStyle = '#111114';
+          ctx.fillRect(bx, by, tw + 10, 17);
+          ctx.strokeStyle = '#FF5500';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 16);
+          ctx.fillStyle = '#F2F2F5';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tag, bx + 5, by + 8.5);
+        }
+      }
+
+      // 12. Focused Fault Pulsing Reticle (#EF4444)
       if (focusedFault) {
         const fp = projectToScreen(projection, t, focusedFault.coordinates);
         if (fp) {
@@ -580,14 +946,12 @@ export function SubseaCanvas({
           const ringR = 8 + phase * 20;
           const ringAlpha = prefersReducedMotion ? 0.7 : (1 - phase) * 0.85;
 
-          // Pulsing target ring
           ctx.beginPath();
           ctx.arc(fx, fy, ringR, 0, Math.PI * 2);
           ctx.strokeStyle = `rgba(239, 68, 68, ${ringAlpha.toFixed(3)})`;
           ctx.lineWidth = 1.25;
           ctx.stroke();
 
-          // Precision reticle crosshairs
           ctx.strokeStyle = '#EF4444';
           ctx.lineWidth = 1.25;
           ctx.beginPath();
@@ -604,11 +968,10 @@ export function SubseaCanvas({
           ctx.fillStyle = '#EF4444';
           ctx.fillRect(fx - 2, fy - 2, 4, 4);
 
-          // Callout tag
           const tag = `${focusedFault.cableName.toUpperCase()} // ${focusedFault.cause}`;
           ctx.font = '500 10px "JetBrains Mono Variable", "JetBrains Mono", monospace';
           const tw = ctx.measureText(tag).width;
-          const bx = Math.min(size.width - tw - 20, Math.max(10, fx + 14));
+          const bx = Math.min(size.width - rightInsetPx - tw - 20, Math.max(10, fx + 14));
           const by = Math.max(14, fy - 22);
           ctx.fillStyle = '#111114';
           ctx.fillRect(bx, by, tw + 12, 20);
@@ -616,13 +979,14 @@ export function SubseaCanvas({
           ctx.lineWidth = 1;
           ctx.strokeRect(bx + 0.5, by + 0.5, tw + 11, 19);
           ctx.fillStyle = '#F2F2F5';
+          ctx.textBaseline = 'middle';
           ctx.fillText(tag, bx + 6, by + 10);
         }
       }
 
       ctx.restore();
 
-      // Continue rAF loop ONLY if animating camera or pulse is active
+      // Continue rAF loop strictly when animating camera, inertia, or active optical pulse
       if (animatingCamera || hasAnimatedOverlay) {
         rafIdRef.current = requestAnimationFrame((nextTs) => {
           rafIdRef.current = null;
@@ -644,22 +1008,32 @@ export function SubseaCanvas({
     size.width,
     size.height,
     projection,
+    centerLon,
     visibleCables,
     selection,
     simulatedPath,
     simulatedChains,
+    failoverBaselinePath,
+    failoverChains,
+    greatCircleChains,
     focusedFault,
     land50mGeo,
+    layers,
+    scrubCoord,
+    scrubDistanceKm,
+    rightInsetPx,
     isMobile,
     prefersReducedMotion,
     hasAnimatedOverlay,
     maybeLoad50mLand,
+    syncHudScale,
     requestDraw,
   ]);
 
-  // Trigger camera fly-to requests from parent (Command Palette, Fault Locate, Simulator)
+  // Trigger camera fly-to / bounds / zoom requests from parent
   useEffect(() => {
     if (!cameraRequest) return;
+    velocityRef.current = { vx: 0, vy: 0 };
 
     let target: CameraTransform = INITIAL_TRANSFORM;
     if (cameraRequest.kind === 'point' && cameraRequest.lonLat) {
@@ -668,12 +1042,23 @@ export function SubseaCanvas({
         cameraRequest.lonLat,
         cameraRequest.zoom ?? 3.6,
         size.width,
-        size.height
+        size.height,
+        rightInsetPx
       );
     } else if (cameraRequest.kind === 'bounds' && cameraRequest.waypoints) {
       target = computeBoundsTransform(
         projection,
         cameraRequest.waypoints,
+        size.width,
+        size.height,
+        rightInsetPx
+      );
+    } else if (cameraRequest.kind === 'zoomDelta' && cameraRequest.zoomFactor) {
+      target = zoomAtPoint(
+        transformRef.current,
+        transformRef.current.k * cameraRequest.zoomFactor,
+        (size.width - rightInsetPx) * 0.5,
+        size.height * 0.5,
         size.width,
         size.height
       );
@@ -684,8 +1069,8 @@ export function SubseaCanvas({
     if (prefersReducedMotion) {
       transformRef.current = target;
       flyTargetRef.current = null;
-      setZoomReadout(Number(target.k.toFixed(1)));
       maybeLoad50mLand(target.k);
+      syncHudScale();
       requestDraw();
       return;
     }
@@ -694,10 +1079,20 @@ export function SubseaCanvas({
       start: { ...transformRef.current },
       end: target,
       startTime: performance.now(),
-      durationMs: 360,
+      durationMs: 320,
     };
     requestDraw();
-  }, [cameraRequest, projection, size.width, size.height, prefersReducedMotion, maybeLoad50mLand, requestDraw]);
+  }, [
+    cameraRequest,
+    projection,
+    size.width,
+    size.height,
+    rightInsetPx,
+    prefersReducedMotion,
+    maybeLoad50mLand,
+    syncHudScale,
+    requestDraw,
+  ]);
 
   // Non-passive wheel zoom toward cursor
   useEffect(() => {
@@ -707,6 +1102,7 @@ export function SubseaCanvas({
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       flyTargetRef.current = null;
+      velocityRef.current = { vx: 0, vy: 0 };
       const rect = canvas.getBoundingClientRect();
       const focalX = e.clientX - rect.left;
       const focalY = e.clientY - rect.top;
@@ -720,19 +1116,26 @@ export function SubseaCanvas({
         size.height
       );
       transformRef.current = next;
-      setZoomReadout(Number(next.k.toFixed(1)));
       maybeLoad50mLand(next.k);
+      syncHudScale();
       requestDraw();
     };
 
     canvas.addEventListener('wheel', handleWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', handleWheel);
-  }, [size.width, size.height, maybeLoad50mLand, requestDraw]);
+  }, [size.width, size.height, maybeLoad50mLand, syncHudScale, requestDraw]);
 
-  // Pointer & Touch gesture handlers
+  const setCanvasCursor = (cursor: 'grab' | 'grabbing' | 'pointer') => {
+    if (canvasRef.current) {
+      canvasRef.current.style.cursor = cursor;
+    }
+  };
+
+  // Pointer & Mouse Handlers
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
     flyTargetRef.current = null;
+    velocityRef.current = { vx: 0, vy: 0 };
     isInteractingRef.current = true;
     dragStateRef.current = {
       active: true,
@@ -740,8 +1143,10 @@ export function SubseaCanvas({
       startY: e.clientY,
       lastX: e.clientX,
       lastY: e.clientY,
+      lastMoveTime: performance.now(),
       moved: false,
     };
+    setCanvasCursor('grabbing');
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -751,15 +1156,23 @@ export function SubseaCanvas({
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
 
-    // Update live coordinates HUD
+    pointerScreenRef.current = { x: px, y: py };
     const geo = screenToGeo(projection, transformRef.current, px, py);
     setCursorCoords(geo);
 
     if (dragStateRef.current.active) {
+      const now = performance.now();
       const dx = e.clientX - dragStateRef.current.lastX;
       const dy = e.clientY - dragStateRef.current.lastY;
+      const dt = Math.max(now - dragStateRef.current.lastMoveTime, 8);
       dragStateRef.current.lastX = e.clientX;
       dragStateRef.current.lastY = e.clientY;
+      dragStateRef.current.lastMoveTime = now;
+
+      velocityRef.current = {
+        vx: Math.max(-28, Math.min(28, (dx / dt) * 16)),
+        vy: Math.max(-28, Math.min(28, (dy / dt) * 16)),
+      };
 
       if (
         Math.hypot(
@@ -784,30 +1197,52 @@ export function SubseaCanvas({
       return;
     }
 
-    // Spatial hit-testing for hover state (stations prioritized over cables)
+    // Spatial hit-test priority: Active Fault Pins -> Landing Stations -> Cables
+    if (layers.faultPins) {
+      const fltId = hitTestFaults(px, py, projectedFaultsRef.current, 10);
+      if (fltId) {
+        hoveredFaultRef.current = fltId;
+        hoveredStationRef.current = null;
+        hoveredCableRef.current = null;
+        setCanvasCursor('pointer');
+        setHoverTarget({ type: 'fault', id: fltId, x: px, y: py });
+        requestDraw();
+        return;
+      }
+    }
+
     const stId = hitTestStations(px, py, projectedStationsRef.current, 10);
     if (stId) {
-      const changed = hoveredStationRef.current !== stId || hoveredCableRef.current !== null;
+      hoveredFaultRef.current = null;
       hoveredStationRef.current = stId;
       hoveredCableRef.current = null;
+      setCanvasCursor('pointer');
       setHoverTarget({ type: 'station', id: stId, x: px, y: py });
-      if (changed) requestDraw();
+      requestDraw();
       return;
     }
 
     const cbId = hitTestCables(px, py, projectedCablesRef.current, 9);
     if (cbId) {
-      const changed = hoveredCableRef.current !== cbId || hoveredStationRef.current !== null;
-      hoveredCableRef.current = cbId;
+      hoveredFaultRef.current = null;
       hoveredStationRef.current = null;
+      hoveredCableRef.current = cbId;
+      setCanvasCursor('pointer');
       setHoverTarget({ type: 'cable', id: cbId, x: px, y: py });
-      if (changed) requestDraw();
+      requestDraw();
       return;
     }
 
-    if (hoveredCableRef.current !== null || hoveredStationRef.current !== null) {
+    setCanvasCursor('grab');
+    if (
+      hoveredCableRef.current !== null ||
+      hoveredStationRef.current !== null ||
+      hoveredFaultRef.current !== null ||
+      layers.crosshair
+    ) {
       hoveredCableRef.current = null;
       hoveredStationRef.current = null;
+      hoveredFaultRef.current = null;
       setHoverTarget(null);
       requestDraw();
     }
@@ -816,8 +1251,16 @@ export function SubseaCanvas({
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const wasDragging = dragStateRef.current.active;
     const moved = dragStateRef.current.moved;
+    const staleMs = performance.now() - dragStateRef.current.lastMoveTime;
     dragStateRef.current.active = false;
     isInteractingRef.current = false;
+    setCanvasCursor(hoverTarget ? 'pointer' : 'grab');
+
+    if (staleMs > 60 || !moved) {
+      velocityRef.current = { vx: 0, vy: 0 };
+    } else if (!prefersReducedMotion) {
+      requestDraw();
+    }
 
     if (wasDragging && !moved) {
       const canvas = canvasRef.current;
@@ -825,6 +1268,15 @@ export function SubseaCanvas({
       const rect = canvas.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
+
+      if (layers.faultPins) {
+        const fltId = hitTestFaults(px, py, projectedFaultsRef.current, 12);
+        const flt = fltId ? FAULT_BY_ID.get(fltId) : null;
+        if (flt) {
+          onSelectFaultPin(flt);
+          return;
+        }
+      }
 
       const stId = hitTestStations(px, py, projectedStationsRef.current, 11);
       if (stId) {
@@ -838,28 +1290,76 @@ export function SubseaCanvas({
         return;
       }
 
-      // Clicking open ocean clears focused fault reticle
       if (focusedFault) {
         onClearFaultFocus();
       }
     }
   };
 
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const fx = e.clientX - rect.left;
+    const fy = e.clientY - rect.top;
+
+    // Only zoom on double-click of ocean/land (not when double-clicking a station/cable)
+    if (
+      hitTestStations(fx, fy, projectedStationsRef.current, 11) ||
+      hitTestCables(fx, fy, projectedCablesRef.current, 10)
+    ) {
+      return;
+    }
+
+    const next = zoomAtPoint(
+      transformRef.current,
+      transformRef.current.k * 1.8,
+      fx,
+      fy,
+      size.width,
+      size.height
+    );
+    if (prefersReducedMotion) {
+      transformRef.current = next;
+      maybeLoad50mLand(next.k);
+      syncHudScale();
+      requestDraw();
+      return;
+    }
+    flyTargetRef.current = {
+      start: { ...transformRef.current },
+      end: next,
+      startTime: performance.now(),
+      durationMs: 240,
+    };
+    requestDraw();
+  };
+
   const handleMouseLeave = () => {
     dragStateRef.current.active = false;
     isInteractingRef.current = false;
+    pointerScreenRef.current = null;
     setCursorCoords(null);
-    if (hoveredCableRef.current !== null || hoveredStationRef.current !== null) {
-      hoveredCableRef.current = null;
-      hoveredStationRef.current = null;
-      setHoverTarget(null);
-      requestDraw();
-    }
+    setCanvasCursor('grab');
+    hoveredCableRef.current = null;
+    hoveredStationRef.current = null;
+    hoveredFaultRef.current = null;
+    setHoverTarget(null);
+    requestDraw();
   };
 
-  // Touch pan & two-finger pinch zoom
+  // Touch pan, 2-finger pinch zoom, smooth 2->1 finger handoff, double-tap zoom & touchcancel
+  const resetTouchState = () => {
+    dragStateRef.current.active = false;
+    pinchStateRef.current.active = false;
+    isInteractingRef.current = false;
+    velocityRef.current = { vx: 0, vy: 0 };
+    requestDraw();
+  };
+
   const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
     flyTargetRef.current = null;
+    velocityRef.current = { vx: 0, vy: 0 };
     isInteractingRef.current = true;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -884,6 +1384,7 @@ export function SubseaCanvas({
         startY: t0.clientY,
         lastX: t0.clientX,
         lastY: t0.clientY,
+        lastMoveTime: performance.now(),
         moved: false,
       };
     }
@@ -923,8 +1424,8 @@ export function SubseaCanvas({
       pinchStateRef.current.lastDist = dist;
       pinchStateRef.current.lastMidX = midX;
       pinchStateRef.current.lastMidY = midY;
-      setZoomReadout(Number(zoomed.k.toFixed(1)));
       maybeLoad50mLand(zoomed.k);
+      syncHudScale();
       requestDraw();
       return;
     }
@@ -932,10 +1433,18 @@ export function SubseaCanvas({
     if (e.touches.length === 1 && dragStateRef.current.active) {
       const t0 = e.touches[0];
       if (!t0) return;
+      const now = performance.now();
       const dx = t0.clientX - dragStateRef.current.lastX;
       const dy = t0.clientY - dragStateRef.current.lastY;
+      const dt = Math.max(now - dragStateRef.current.lastMoveTime, 8);
       dragStateRef.current.lastX = t0.clientX;
       dragStateRef.current.lastY = t0.clientY;
+      dragStateRef.current.lastMoveTime = now;
+
+      velocityRef.current = {
+        vx: Math.max(-24, Math.min(24, (dx / dt) * 16)),
+        vy: Math.max(-24, Math.min(24, (dy / dt) * 16)),
+      };
 
       if (
         Math.hypot(
@@ -960,15 +1469,40 @@ export function SubseaCanvas({
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    const wasTap = dragStateRef.current.active && !dragStateRef.current.moved && !pinchStateRef.current.active;
+    // Smooth 2-finger -> 1-finger handoff without coordinate jumps
+    if (e.touches.length === 1) {
+      const remaining = e.touches[0];
+      pinchStateRef.current.active = false;
+      if (remaining) {
+        dragStateRef.current = {
+          active: true,
+          startX: remaining.clientX,
+          startY: remaining.clientY,
+          lastX: remaining.clientX,
+          lastY: remaining.clientY,
+          lastMoveTime: performance.now(),
+          moved: true, // Prevent accidental tap after pinch release
+        };
+      }
+      return;
+    }
+
+    const wasTap =
+      dragStateRef.current.active &&
+      !dragStateRef.current.moved &&
+      !pinchStateRef.current.active;
     const tapX = dragStateRef.current.startX;
     const tapY = dragStateRef.current.startY;
+    const staleMs = performance.now() - dragStateRef.current.lastMoveTime;
 
     if (e.touches.length === 0) {
       dragStateRef.current.active = false;
       pinchStateRef.current.active = false;
       isInteractingRef.current = false;
-      requestDraw(); // Redraw full vertex density after touch interaction ends
+      if (staleMs > 60 || wasTap) {
+        velocityRef.current = { vx: 0, vy: 0 };
+      }
+      requestDraw();
     }
 
     if (wasTap) {
@@ -978,38 +1512,74 @@ export function SubseaCanvas({
       const px = tapX - rect.left;
       const py = tapY - rect.top;
 
+      if (layers.faultPins) {
+        const fltId = hitTestFaults(px, py, projectedFaultsRef.current, 22);
+        const flt = fltId ? FAULT_BY_ID.get(fltId) : null;
+        if (flt) {
+          onSelectFaultPin(flt);
+          return;
+        }
+      }
+
       const stId = hitTestStations(px, py, projectedStationsRef.current, 20);
       if (stId) {
         onSelect({ type: 'station', id: stId });
         return;
       }
+
       const cbId = hitTestCables(px, py, projectedCablesRef.current, 18);
       if (cbId) {
         onSelect({ type: 'cable', id: cbId });
+        return;
+      }
+
+      // Double-tap zoom on open map
+      const now = performance.now();
+      if (
+        now - lastTapRef.current.time < 300 &&
+        Math.hypot(px - lastTapRef.current.x, py - lastTapRef.current.y) < 28
+      ) {
+        const next = zoomAtPoint(
+          transformRef.current,
+          transformRef.current.k * 1.8,
+          px,
+          py,
+          size.width,
+          size.height
+        );
+        transformRef.current = next;
+        maybeLoad50mLand(next.k);
+        syncHudScale();
+        requestDraw();
+        lastTapRef.current.time = 0;
+      } else {
+        lastTapRef.current = { time: now, x: px, y: py };
       }
     }
   };
 
   const stepZoom = (deltaFactor: number) => {
     flyTargetRef.current = null;
+    velocityRef.current = { vx: 0, vy: 0 };
     const next = zoomAtPoint(
       transformRef.current,
       transformRef.current.k * deltaFactor,
-      size.width * 0.5,
+      (size.width - rightInsetPx) * 0.5,
       size.height * 0.5,
       size.width,
       size.height
     );
     transformRef.current = next;
-    setZoomReadout(Number(next.k.toFixed(1)));
     maybeLoad50mLand(next.k);
+    syncHudScale();
     requestDraw();
   };
 
   const handleFitAll = () => {
+    velocityRef.current = { vx: 0, vy: 0 };
     if (prefersReducedMotion) {
       transformRef.current = INITIAL_TRANSFORM;
-      setZoomReadout(1.0);
+      syncHudScale();
       requestDraw();
       return;
     }
@@ -1017,7 +1587,7 @@ export function SubseaCanvas({
       start: { ...transformRef.current },
       end: INITIAL_TRANSFORM,
       startTime: performance.now(),
-      durationMs: 280,
+      durationMs: 260,
     };
     requestDraw();
   };
@@ -1025,8 +1595,13 @@ export function SubseaCanvas({
   const hoveredCable = hoverTarget?.type === 'cable' ? CABLE_BY_ID.get(hoverTarget.id) : null;
   const hoveredStation =
     hoverTarget?.type === 'station' ? STATION_BY_ID.get(hoverTarget.id) : null;
+  const hoveredFault = hoverTarget?.type === 'fault' ? FAULT_BY_ID.get(hoverTarget.id) : null;
 
   const touchButtonSize = isMobile || isTablet ? 'w-[44px] h-[44px]' : 'w-8 h-8';
+  const rightHudShiftStyle = {
+    transform: rightInsetPx > 0 ? `translate3d(-${rightInsetPx}px, 0, 0)` : 'translate3d(0, 0, 0)',
+    transition: 'transform var(--dur-std) var(--ease-decel)',
+  };
 
   return (
     <div
@@ -1039,85 +1614,222 @@ export function SubseaCanvas({
         aria-label="Global subsea fiber-optic cable interactive atlas"
         role="img"
         className="block w-full h-full touch-none"
-        style={{
-          cursor: dragStateRef.current.active
-            ? 'grabbing'
-            : hoverTarget
-              ? 'pointer'
-              : 'grab',
-        }}
+        style={{ cursor: 'grab' }}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseLeave}
+        onDoubleClick={handleDoubleClick}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
+        onTouchCancel={resetTouchState}
       />
 
-      {/* Top-Left Filter HUD */}
-      <div
-        className="absolute top-3 left-3 flex items-center gap-1 p-1 border"
-        style={{
-          backgroundColor: 'var(--bg-surface-1)',
-          borderColor: 'var(--border-hairline)',
-          borderRadius: 'var(--radius-xs)',
-        }}
-        role="group"
-        aria-label="Cable status filter"
-      >
-        {(
-          [
-            { key: 'ALL', label: 'ALL' },
-            { key: 'ACTIVE', label: 'ACTIVE' },
-            { key: 'FAULT_DEGRADED', label: 'FAULT / DEGRADED' },
-          ] as const
-        ).map((item) => {
-          const active = atlasFilter === item.key;
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => onFilterChange(item.key)}
-              aria-pressed={active}
-              className="mono-data text-[11px] px-2.5 tracking-wider uppercase transition-colors"
-              style={{
-                minHeight: isMobile || isTablet ? '36px' : '26px',
-                borderRadius: 'var(--radius-xs)',
-                backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
-                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                border: active
-                  ? '1px solid var(--accent-signal-border)'
-                  : '1px solid transparent',
-              }}
+      {/* Top-Left Filter Pills & Layers Instrument Popover */}
+      <div className="absolute top-3 left-3 flex flex-col items-start gap-1.5 z-20">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            className="flex items-center gap-1 p-1 border"
+            style={{
+              backgroundColor: 'var(--bg-surface-1)',
+              borderColor: 'var(--border-hairline)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+            role="group"
+            aria-label="Cable status filter"
+          >
+            {(
+              [
+                { key: 'ALL', label: 'ALL' },
+                { key: 'ACTIVE', label: 'ACTIVE' },
+                { key: 'FAULT_DEGRADED', label: isMobile ? 'FAULT' : 'FAULT / DEGRADED' },
+              ] as const
+            ).map((item) => {
+              const active = atlasFilter === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => onFilterChange(item.key)}
+                  aria-pressed={active}
+                  className="mono-data text-[11px] px-2 tracking-wider uppercase transition-colors"
+                  style={{
+                    minHeight: isMobile || isTablet ? '36px' : '26px',
+                    borderRadius: 'var(--radius-xs)',
+                    backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    border: active
+                      ? '1px solid var(--accent-signal-border)'
+                      : '1px solid transparent',
+                  }}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setLayersOpen((prev) => !prev)}
+            aria-expanded={layersOpen}
+            aria-label="Toggle map layers and projection center"
+            className="mono-data text-[11px] flex items-center justify-center gap-1.5 border transition-colors shrink-0"
+            style={{
+              minWidth: isMobile ? '44px' : undefined,
+              paddingInline: isMobile ? '0px' : '10px',
+              minHeight: isMobile || isTablet ? '44px' : '36px',
+              backgroundColor: layersOpen ? 'var(--bg-surface-2)' : 'var(--bg-surface-1)',
+              borderColor: layersOpen ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
+              color: layersOpen ? 'var(--text-primary)' : 'var(--text-secondary)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <Layers size={14} strokeWidth={1.75} style={{ color: layersOpen ? 'var(--accent-signal)' : undefined }} />
+            {!isMobile && <span>LAYERS</span>}
+          </button>
+        </div>
+
+        {/* Collapsible Layers & Projection Control Popover */}
+        {layersOpen && (
+          <div
+            className="w-[244px] p-3 border flex flex-col gap-3"
+            style={{
+              backgroundColor: 'var(--bg-surface-1)',
+              borderColor: 'var(--border-strong)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <div>
+              <div className="micro-label mb-1.5">PROJECTION CENTER</div>
+              <div className="grid grid-cols-2 gap-1">
+                {(
+                  [
+                    { key: 'atlantic', label: '0° ATLANTIC' },
+                    { key: 'pacific', label: '180° PACIFIC' },
+                  ] as const
+                ).map((opt) => {
+                  const active = projectionPreset === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => onProjectionPresetChange(opt.key)}
+                      aria-pressed={active}
+                      className="mono-data text-[10px] py-1.5 border"
+                      style={{
+                        borderRadius: 'var(--radius-xs)',
+                        borderColor: active
+                          ? 'var(--accent-signal-border)'
+                          : 'var(--border-hairline)',
+                        backgroundColor: active
+                          ? 'var(--accent-signal-dim)'
+                          : 'var(--bg-surface-2)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <div className="micro-label mb-0.5">CARTOGRAPHIC LAYERS</div>
+              {(
+                [
+                  { key: 'graticule', label: '15° Graticule Grid' },
+                  { key: 'tectonics', label: 'Ridges & Trenches' },
+                  { key: 'labels', label: 'Station Labels' },
+                  { key: 'faultPins', label: 'Active Fault Pins' },
+                  ...(!isMobile
+                    ? [{ key: 'crosshair' as const, label: 'Cursor Reticle' }]
+                    : []),
+                ] as const
+              ).map((item) => {
+                const enabled = layers[item.key];
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() =>
+                      setLayers((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                    }
+                    aria-pressed={enabled}
+                    className="flex items-center justify-between px-2 py-1.5 border text-left"
+                    style={{
+                      minHeight: isMobile || isTablet ? '36px' : '28px',
+                      borderColor: 'var(--border-hairline)',
+                      backgroundColor: enabled ? 'var(--bg-surface-2)' : 'transparent',
+                      borderRadius: 'var(--radius-xs)',
+                    }}
+                  >
+                    <span className="text-[12px]" style={{ color: 'var(--text-primary)' }}>
+                      {item.label}
+                    </span>
+                    <span
+                      className="mono-data text-[10px]"
+                      style={{ color: enabled ? 'var(--accent-signal)' : 'var(--text-muted)' }}
+                    >
+                      {enabled ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Compact Status Legend */}
+            <div
+              className="pt-2 border-t grid grid-cols-2 gap-1.5 mono-data text-[10px]"
+              style={{ borderColor: 'var(--border-hairline)', color: 'var(--text-secondary)' }}
             >
-              {item.label}
-            </button>
-          );
-        })}
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-0.5 bg-[#2D2D38] inline-block" /> ACTIVE TRUNK
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-0.5 bg-[#FF5500] inline-block" /> SELECTED
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#EAB308] inline-block" /> DEGRADED
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] inline-block" /> FAULT PIN
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-0.5 bg-[#6366F1] inline-block" /> PLANNED
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-2 border border-[#9494A3] rotate-45 inline-block" /> OFFSHORE BU
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Focused Fault Banner Pill */}
       {focusedFault && (
         <div
-          className="absolute top-3 right-3 flex items-center gap-2 px-2.5 py-1.5 border"
+          className="absolute top-3 right-3 z-20 flex items-center gap-2 px-2.5 py-1.5 border"
           style={{
+            ...rightHudShiftStyle,
             backgroundColor: 'var(--bg-surface-1)',
             borderColor: 'var(--status-fault)',
             borderRadius: 'var(--radius-xs)',
           }}
         >
           <span
-            className="inline-block w-1.5 h-1.5 rounded-full"
+            className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
             style={{ backgroundColor: 'var(--status-fault)' }}
           />
-          <span className="mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
-            RETICLE LOCKED: {focusedFault.cableName}
+          <span className="mono-data text-[11px] truncate max-w-[190px]" style={{ color: 'var(--text-primary)' }}>
+            {focusedFault.cableName}
           </span>
           <button
             type="button"
             onClick={onClearFaultFocus}
-            className="mono-data text-[11px] px-1.5 py-0.5 border"
+            className="mono-data text-[10px] px-1.5 py-0.5 border"
             style={{
               borderColor: 'var(--border-strong)',
               color: 'var(--text-secondary)',
@@ -1130,7 +1842,7 @@ export function SubseaCanvas({
         </div>
       )}
 
-      {/* Bottom-Left Coordinates & Scale Telemetry HUD */}
+      {/* Bottom-Left Coordinates, Magnification, LOD & Dynamic Metric Scale Bar HUD */}
       <div
         className="absolute bottom-3 left-3 flex items-center gap-2.5 px-2.5 py-1.5 border pointer-events-none"
         style={{
@@ -1139,7 +1851,7 @@ export function SubseaCanvas({
           borderRadius: 'var(--radius-xs)',
         }}
       >
-        {!isMobile && (
+        {!isMobile && size.width >= 680 && (
           <>
             <div className="flex items-center gap-1.5">
               <span className="micro-label">POS</span>
@@ -1171,12 +1883,36 @@ export function SubseaCanvas({
             {zoomReadout >= 2.0 && land50mGeo ? '50M' : '110M'}
           </span>
         </div>
+        {!isMobile && size.width >= 540 && (
+          <>
+            <div
+              className="w-px h-3"
+              style={{ backgroundColor: 'var(--border-hairline)' }}
+              aria-hidden="true"
+            />
+            {/* Dynamic Calibrated Metric Scale Bar */}
+            <div className="flex items-center gap-2">
+              <div
+                className="relative h-2 border-l border-r border-b"
+                style={{
+                  width: `${scaleBar.widthPx}px`,
+                  borderColor: 'var(--text-secondary)',
+                }}
+                aria-hidden="true"
+              />
+              <span className="mono-data text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                {scaleBar.labelKm}
+              </span>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Bottom-Right Zoom & Reset Controls */}
+      {/* Bottom-Right Zoom & Reset Controls (Smooth GPU shift when desktop drawer opens) */}
       <div
-        className="absolute bottom-3 right-3 flex items-center gap-1 p-1 border"
+        className="absolute bottom-3 right-3 z-20 flex items-center gap-1 p-1 border"
         style={{
+          ...rightHudShiftStyle,
           backgroundColor: 'var(--bg-surface-1)',
           borderColor: 'var(--border-hairline)',
           borderRadius: 'var(--radius-xs)',
@@ -1231,19 +1967,36 @@ export function SubseaCanvas({
       </div>
 
       {/* Hover Telemetry Tooltip (Desktop) */}
-      {!isMobile && hoverTarget && (hoveredCable || hoveredStation) && (
+      {!isMobile && hoverTarget && (hoveredCable || hoveredStation || hoveredFault) && (
         <div
           className="absolute pointer-events-none z-20 px-2.5 py-2 border"
           style={{
-            left: Math.min(hoverTarget.x + 14, size.width - 230),
+            left: Math.min(hoverTarget.x + 14, size.width - rightInsetPx - 232),
             top: Math.max(12, hoverTarget.y - 12),
-            width: '216px',
+            width: '220px',
             backgroundColor: 'var(--bg-surface-1)',
-            borderColor: 'var(--border-strong)',
+            borderColor: hoveredFault ? 'var(--status-fault)' : 'var(--border-strong)',
             borderRadius: 'var(--radius-xs)',
           }}
         >
-          {hoveredCable ? (
+          {hoveredFault ? (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="mono-data text-[10px]" style={{ color: 'var(--status-fault)' }}>
+                  ACTIVE FAULT PIN
+                </span>
+                <span className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  -{hoveredFault.depthMeters}m
+                </span>
+              </div>
+              <div className="mt-0.5 text-[12px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                {hoveredFault.cableName}
+              </div>
+              <div className="mt-0.5 mono-data text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                {hoveredFault.cause} · {hoveredFault.vesselName ?? 'DISPATCH'}
+              </div>
+            </>
+          ) : hoveredCable ? (
             <>
               <div className="flex items-center justify-between gap-2">
                 <span
@@ -1292,7 +2045,7 @@ export function SubseaCanvas({
         </div>
       )}
 
-      {/* Accessible Screen-Reader Fallback Table for Map Selection */}
+      {/* Accessible Screen-Reader Fallback Table */}
       <div className="sr-only">
         <h2>Subsea Cable Systems Directory</h2>
         <table>

@@ -14,6 +14,12 @@ export interface ProjectedStationNode {
   isExchangeHub: boolean;
 }
 
+export interface ProjectedFaultNode {
+  faultId: string;
+  x: number;
+  y: number;
+}
+
 /**
  * Compute bounding box for a projected cable geometry to accelerate hit-testing.
  */
@@ -71,6 +77,32 @@ export function pointToSegmentDistanceSq(
 }
 
 /**
+ * Hit-test projected active fault pin markers.
+ */
+export function hitTestFaults(
+  px: number,
+  py: number,
+  faults: ProjectedFaultNode[],
+  thresholdPx: number
+): string | null {
+  const maxDistSq = thresholdPx * thresholdPx;
+  let bestId: string | null = null;
+  let bestDistSq = maxDistSq;
+
+  for (const flt of faults) {
+    const dx = px - flt.x;
+    const dy = py - flt.y;
+    const distSq = dx * dx + dy * dy;
+    if (distSq <= maxDistSq && distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestId = flt.faultId;
+    }
+  }
+
+  return bestId;
+}
+
+/**
  * Hit-test projected landing station nodes; prioritizes exchange hubs on ties.
  */
 export function hitTestStations(
@@ -111,7 +143,6 @@ export function hitTestCables(
   let bestDistSq = maxDistSq;
 
   for (const cable of cables) {
-    // Fast AABB rejection
     if (
       px < cable.minX - thresholdPx ||
       px > cable.maxX + thresholdPx ||
