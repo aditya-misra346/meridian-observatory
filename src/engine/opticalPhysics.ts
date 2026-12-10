@@ -3,7 +3,13 @@ import { CABLE_BY_ID, SUBSEA_CABLES } from '../data/cables';
 import { CHOKEPOINT_BY_ID } from '../data/chokepoints';
 import { FAULT_EVENTS } from '../data/faults';
 import { EXCHANGE_HUBS, STATION_BY_ID } from '../data/stations';
-import type { CableStatus, ChokepointId, FiberProfileId, SubseaCable } from '../data/types';
+import type {
+  CableStatus,
+  ChokepointId,
+  FiberProfileId,
+  OwnerFilter,
+  SubseaCable,
+} from '../data/types';
 
 export const SPEED_OF_LIGHT_VACUUM_KM_S = 299_792.458;
 export const SILICA_REFRACTIVE_INDEX = 1.468;
@@ -50,6 +56,29 @@ export interface OpticalPathOptions {
   includePlanned?: boolean;
   fiberProfile?: FiberProfileId;
   chokepointId?: ChokepointId | null;
+  excludeCableIds?: string[];
+  excludeEdgeIds?: string[];
+}
+
+export type DiversityGrade =
+  | 'TIER-1 DISJOINT'
+  | 'PARTIAL DIVERSITY'
+  | 'SINGLE-CORRIDOR RISK';
+
+export interface DiversePathsResult {
+  paths: OpticalPathResult[];
+  diversityGrade: DiversityGrade;
+  sharedTransitStations: string[];
+  backupPenaltyMs: number | null;
+}
+
+export interface CableRiskProfile {
+  shallowShelfPct: number;
+  slopePct: number;
+  abyssalPct: number;
+  historicalFaultCount: number;
+  activeFaultCount: number;
+  riskLevel: 'LOW' | 'MODERATE' | 'ELEVATED';
 }
 
 export interface OpticalHop {
@@ -213,9 +242,25 @@ const TERRESTRIAL_INTERCONNECTS: Array<{
   { a: 'nyc', b: 'lyn', distanceKm: 345, label: 'Northeast Corridor Metro Fiber' },
   { a: 'nyc', b: 'lax', distanceKm: 4520, label: 'US Transcontinental Fiber Backbone', via: [[-95.0, 39.2]] },
   { a: 'lax', b: 'bdo', distanceKm: 1295, label: 'Pacific Coast Terrestrial Backbone' },
+  { a: 'vbh', b: 'mia', distanceKm: 1480, label: 'US Southeast Coastal Fiber' },
+  { a: 'nyc', b: 'mia', distanceKm: 2040, label: 'I-95 Optical Express Backbone' },
+  {
+    a: 'mia',
+    b: 'for',
+    distanceKm: 6350,
+    label: 'Monet / Americas-II Atlantic Express',
+    segmentType: 'SUBSEA',
+    via: [
+      [-72.0, 22.0],
+      [-58.0, 15.0],
+      [-46.5, 4.5],
+    ],
+  },
 
   { a: 'lon', b: 'bud', distanceKm: 358, label: 'UK South-West Terrestrial Backhaul' },
   { a: 'lon', b: 'fra', distanceKm: 775, label: 'Channel Tunnel — Frankfurt Backbone' },
+  { a: 'lon', b: 'cph', distanceKm: 980, label: 'North Sea — Jutland Express', segmentType: 'SUBSEA', via: [[3.8, 53.8]] },
+  { a: 'fra', b: 'cph', distanceKm: 745, label: 'Hamburg–Jutland Optical Corridor' },
   { a: 'lon', b: 'mrs', distanceKm: 1185, label: 'Paris–Lyon–Marseille Express Fiber' },
   { a: 'fra', b: 'mrs', distanceKm: 940, label: 'Rhine–Rhône Optical Corridor' },
   { a: 'fra', b: 'goa', distanceKm: 815, label: 'Gotthard Trans-Alpine Fiber' },
@@ -281,6 +326,51 @@ const TERRESTRIAL_INTERCONNECTS: Array<{
       [115.6, -32.0],
       [133.0, -35.8],
     ],
+  },
+  {
+    a: 'per',
+    b: 'syd',
+    distanceKm: 3940,
+    label: 'Trans-Australian Optical Backbone',
+    via: [[134.5, -31.8]],
+  },
+  {
+    a: 'sin',
+    b: 'per',
+    distanceKm: 4650,
+    label: 'INDIGO West Indian Ocean Trunk',
+    segmentType: 'SUBSEA',
+    via: [
+      [105.4, -5.8],
+      [110.2, -19.5],
+    ],
+  },
+  {
+    a: 'lad',
+    b: 'cpt',
+    distanceKm: 3180,
+    label: 'WACS Southern Atlantic Express',
+    segmentType: 'SUBSEA',
+    via: [
+      [11.5, -18.2],
+      [14.2, -26.5],
+    ],
+  },
+  {
+    a: 'lad',
+    b: 'los',
+    distanceKm: 2350,
+    label: 'WACS Gulf of Guinea Coastal Link',
+    segmentType: 'SUBSEA',
+    via: [[7.8, -1.5]],
+  },
+  {
+    a: 'icn',
+    b: 'tyo',
+    distanceKm: 1240,
+    label: 'KJCN Korea Strait Express',
+    segmentType: 'SUBSEA',
+    via: [[133.4, 34.4]],
   },
 ];
 
@@ -565,6 +655,14 @@ export function computeOpticalPath(
   const fiberProfileId: FiberProfileId = opts.fiberProfile ?? 'G654E';
   const fiberSpec = FIBER_PROFILES[fiberProfileId];
   const chokepoint = opts.chokepointId ? CHOKEPOINT_BY_ID.get(opts.chokepointId) ?? null : null;
+  const excludedCables =
+    opts.excludeCableIds && opts.excludeCableIds.length > 0
+      ? new Set(opts.excludeCableIds)
+      : null;
+  const excludedEdges =
+    opts.excludeEdgeIds && opts.excludeEdgeIds.length > 0
+      ? new Set(opts.excludeEdgeIds)
+      : null;
 
   const graph = getOpticalGraph();
   const originSt = STATION_BY_ID.get(originId);
@@ -598,6 +696,8 @@ export function computeOpticalPath(
       if (visited.has(edge.to)) continue;
       if (!includePlanned && edge.cableStatus === 'PLANNED') continue;
       if (avoidFaulted && edge.isFaultedSegment) continue;
+      if (excludedCables && edge.cableId && excludedCables.has(edge.cableId)) continue;
+      if (excludedEdges && excludedEdges.has(edge.id)) continue;
       if (
         chokepoint &&
         edge.segmentType === 'SUBSEA' &&
@@ -900,4 +1000,188 @@ export function computeChokepointImpact(
     totalIsolatedPairs,
     corridorImpacts,
   };
+}
+
+/**
+ * Compute up to 3 progressively cable-disjoint diversity paths (Primary, Backup, Tertiary)
+ * plus a corridor resilience scorecard (Diversity Grade, Shared SPOF Stations, Failover Penalty).
+ */
+export function computeDiversePaths(
+  originId: string,
+  destinationId: string,
+  options: Omit<OpticalPathOptions, 'excludeCableIds' | 'excludeEdgeIds'> = {}
+): DiversePathsResult | null {
+  const primary = computeOpticalPath(originId, destinationId, options);
+  if (!primary) return null;
+
+  const paths: OpticalPathResult[] = [primary];
+  const usedCableIds = new Set<string>(primary.highlightedCableIds);
+
+  const collectSubseaEdgeKeys = (res: OpticalPathResult, out: Set<string>) => {
+    const graph = getOpticalGraph();
+    for (const hop of res.hops) {
+      if (hop.segmentType !== 'SUBSEA') continue;
+      const edges = graph.get(hop.fromStationId) ?? [];
+      for (const e of edges) {
+        if (e.to === hop.toStationId && e.cableId === hop.cableId) {
+          out.add(e.id);
+        }
+      }
+      const revEdges = graph.get(hop.toStationId) ?? [];
+      for (const e of revEdges) {
+        if (e.to === hop.fromStationId && e.cableId === hop.cableId) {
+          out.add(e.id);
+        }
+      }
+    }
+  };
+
+  const usedEdgeIds = new Set<string>();
+  collectSubseaEdgeKeys(primary, usedEdgeIds);
+
+  let strictCableDisjointBackup = false;
+
+  if (usedCableIds.size > 0) {
+    // 1. Try strictly cable-disjoint Backup path first
+    let backup = computeOpticalPath(originId, destinationId, {
+      ...options,
+      excludeCableIds: Array.from(usedCableIds),
+    });
+    if (backup && backup.highlightedCableIds.some((id) => !usedCableIds.has(id))) {
+      strictCableDisjointBackup = true;
+    } else {
+      // 2. Fall back to strictly subsea-segment-disjoint Backup path (zero shared subsea spans)
+      backup = computeOpticalPath(originId, destinationId, {
+        ...options,
+        excludeEdgeIds: Array.from(usedEdgeIds),
+      });
+    }
+
+    if (backup) {
+      paths.push(backup);
+      for (const id of backup.highlightedCableIds) usedCableIds.add(id);
+      collectSubseaEdgeKeys(backup, usedEdgeIds);
+
+      // 3. Try Tertiary path (cable-disjoint first, then segment-disjoint)
+      let tertiary = computeOpticalPath(originId, destinationId, {
+        ...options,
+        excludeCableIds: Array.from(usedCableIds),
+      });
+      if (!tertiary || !tertiary.highlightedCableIds.some((id) => !usedCableIds.has(id))) {
+        tertiary = computeOpticalPath(originId, destinationId, {
+          ...options,
+          excludeEdgeIds: Array.from(usedEdgeIds),
+        });
+      }
+      if (tertiary && tertiary.totalDistanceKm !== backup.totalDistanceKm) {
+        paths.push(tertiary);
+      }
+    }
+  }
+
+  const backup = paths[1] ?? null;
+  const backupPenaltyMs = backup
+    ? Number((backup.operationalRttMs - primary.operationalRttMs).toFixed(1))
+    : null;
+
+  let sharedTransitStations: string[] = [];
+  if (backup) {
+    const pMid = new Set(
+      primary.transitStationIds.filter((s) => s !== originId && s !== destinationId)
+    );
+    sharedTransitStations = backup.transitStationIds.filter(
+      (s) => s !== originId && s !== destinationId && pMid.has(s)
+    );
+  }
+
+  let diversityGrade: DiversityGrade = 'SINGLE-CORRIDOR RISK';
+  if (backup) {
+    diversityGrade =
+      strictCableDisjointBackup && sharedTransitStations.length === 0
+        ? 'TIER-1 DISJOINT'
+        : 'PARTIAL DIVERSITY';
+  }
+
+  return {
+    paths,
+    diversityGrade,
+    sharedTransitStations,
+    backupPenaltyMs,
+  };
+}
+
+/**
+ * Compute submarine depth-zone vulnerability and fault risk profile for any subsea cable.
+ */
+export function computeCableRiskProfile(cable: SubseaCable): CableRiskProfile {
+  const pts = cable.bathymetry;
+  let shallowKm = 0;
+  let slopeKm = 0;
+  let abyssalKm = 0;
+  let totalSpan = 0;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (!a || !b) continue;
+    const span = Math.max(0, b.distanceKm - a.distanceKm);
+    if (span <= 0) continue;
+
+    // Subdivide each segment into 10 slices for accurate zone integration
+    const slices = 10;
+    const sliceKm = span / slices;
+    for (let s = 0; s < slices; s++) {
+      const t = (s + 0.5) / slices;
+      const absDepth = Math.abs(a.depthMeters + (b.depthMeters - a.depthMeters) * t);
+      if (absDepth <= 200) shallowKm += sliceKm;
+      else if (absDepth <= 3000) slopeKm += sliceKm;
+      else abyssalKm += sliceKm;
+    }
+    totalSpan += span;
+  }
+
+  const denom = Math.max(totalSpan, 1);
+  const shallowShelfPct = Math.round((shallowKm / denom) * 100);
+  const abyssalPct = Math.round((abyssalKm / denom) * 100);
+  const slopePct = Math.max(0, 100 - shallowShelfPct - abyssalPct);
+
+  const cableFaults = FAULT_EVENTS.filter((f) => f.cableId === cable.id);
+  const historicalFaultCount = cableFaults.length;
+  const activeFaultCount = cableFaults.filter((f) => f.status !== 'REPAIRED').length;
+
+  let riskLevel: 'LOW' | 'MODERATE' | 'ELEVATED' = 'LOW';
+  if (activeFaultCount > 0 || shallowShelfPct >= 22) {
+    riskLevel = 'ELEVATED';
+  } else if (historicalFaultCount > 0 || shallowShelfPct >= 10 || cable.maxDepthMeters >= 6000) {
+    riskLevel = 'MODERATE';
+  }
+
+  return {
+    shallowShelfPct,
+    slopePct,
+    abyssalPct,
+    historicalFaultCount,
+    activeFaultCount,
+    riskLevel,
+  };
+}
+
+/**
+ * Match a subsea cable against hyperscaler or consortium ownership filters.
+ */
+export function matchesOwnerFilter(cable: SubseaCable, filter: OwnerFilter): boolean {
+  if (filter === 'ALL') return true;
+  const joined = cable.owners.map((o) => o.toLowerCase());
+  const hasHyper = (name: string) => joined.some((o) => o.includes(name));
+  if (filter === 'GOOGLE') return hasHyper('google');
+  if (filter === 'META') return hasHyper('meta');
+  if (filter === 'MICROSOFT') return hasHyper('microsoft');
+  if (filter === 'AMAZON') return hasHyper('amazon');
+  // CONSORTIA: traditional telecom/neutral consortia without hyperscaler lead
+  return (
+    !hasHyper('google') &&
+    !hasHyper('meta') &&
+    !hasHyper('microsoft') &&
+    !hasHyper('amazon')
+  );
 }

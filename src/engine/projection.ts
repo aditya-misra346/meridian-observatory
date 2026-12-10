@@ -589,3 +589,41 @@ export function formatCoordinates(lonLat: [number, number] | null): string {
   const lonDir = lon >= 0 ? 'E' : 'W';
   return `${Math.abs(lat).toFixed(4)}° ${latDir}, ${Math.abs(lon).toFixed(4)}° ${lonDir}`;
 }
+
+/**
+ * Parse user-entered WGS84 coordinates in decimal ("35.68, 139.69")
+ * or cardinal ("35.68N 139.69E", "12.6° N, 43.3° E") formats into [lon, lat].
+ */
+export function parseCoordinateQuery(raw: string): [number, number] | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 48) return null;
+
+  // Cardinal format: e.g. "12.6° N, 43.3° E" or "35.68N 139.69E"
+  const cardinalRe =
+    /^(-?\d+(?:\.\d+)?)\s*°?\s*([NSns])\s*[,;\s]+\s*(-?\d+(?:\.\d+)?)\s*°?\s*([EWew])$/;
+  const cardMatch = cardinalRe.exec(trimmed);
+  if (cardMatch) {
+    const rawLat = Number(cardMatch[1]);
+    const ns = cardMatch[2]?.toUpperCase();
+    const rawLon = Number(cardMatch[3]);
+    const ew = cardMatch[4]?.toUpperCase();
+    if (!Number.isFinite(rawLat) || !Number.isFinite(rawLon)) return null;
+    const lat = ns === 'S' ? -Math.abs(rawLat) : Math.abs(rawLat);
+    const lon = ew === 'W' ? -Math.abs(rawLon) : Math.abs(rawLon);
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+    return [lon, lat];
+  }
+
+  // Decimal format: e.g. "35.68, 139.69" or "-33.86 151.21"
+  const decimalRe = /^(-?\d+(?:\.\d+)?)\s*[,;\s]+\s*(-?\d+(?:\.\d+)?)$/;
+  const decMatch = decimalRe.exec(trimmed);
+  if (decMatch) {
+    const lat = Number(decMatch[1]);
+    const lon = Number(decMatch[2]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+    return [lon, lat];
+  }
+
+  return null;
+}
