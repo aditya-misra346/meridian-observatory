@@ -65,13 +65,28 @@ export interface FaultEvent {
   impactSummary: string;
 }
 
-export type FiberProfileId = 'G654E' | 'G652D' | 'HOLLOW_CORE';
+export type ChokepointId =
+  | 'bab-el-mandeb'
+  | 'suez-corridor'
+  | 'luzon-strait'
+  | 'celtic-approaches';
 
-export type ProjectionPreset = 'atlantic' | 'pacific';
+export interface ChokepointSpec {
+  id: ChokepointId;
+  name: string;
+  shortName: string;
+  region: string;
+  coordinates: [number, number];
+  radiusKm: number;
+  description: string;
+}
+
+export type FiberProfileId = 'G654E' | 'G652D' | 'HOLLOW_CORE';
 
 export interface CanvasLayerVisibility {
   graticule: boolean;
   tectonics: boolean;
+  terminator: boolean;
   labels: boolean;
   faultPins: boolean;
   crosshair: boolean;

@@ -2,6 +2,10 @@ import type { FaultCause, FaultEvent, FaultStatus } from './types';
 
 export type { FaultCause, FaultEvent, FaultStatus };
 
+/**
+ * Indexed historical and active subsea cable faults.
+ * All coordinates are snapped directly onto the affected cable's physical maritime path (<15 km).
+ */
 export const FAULT_EVENTS: FaultEvent[] = [
   {
     id: 'flt-2026-014',
@@ -10,11 +14,11 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'SEA-ME-WE 6',
     cause: 'ANCHOR_DRAG',
     depthMeters: 185,
-    coordinates: [43.28, 12.64],
+    coordinates: [42.68, 12.72],
     status: 'CABLE_SHIP_ON_SITE',
     vesselName: 'CS René Descartes',
     impactSummary:
-      'Full dual-segment fiber sever in Bab el-Mandeb narrow shipping lane; Euro-Asia express traffic rerouted via 2Africa Cape path (+48 ms RTT).',
+      'Full dual-segment fiber sever in Bab el-Mandeb narrow shipping lane; Euro-Asia express traffic rerouted via 2Africa Cape path or westbound Atlantic–Pacific.',
   },
   {
     id: 'flt-2026-013',
@@ -23,7 +27,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: '2Africa',
     cause: 'SHUNT_FAULT',
     depthMeters: 1420,
-    coordinates: [1.84, 5.12],
+    coordinates: [1.96, 5.52],
     status: 'INVESTIGATING',
     vesselName: 'CS Léon Thévenin',
     impactSummary:
@@ -36,11 +40,11 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'PLCN (Pacific Light Cable Network)',
     cause: 'SEISMIC_SLUMP',
     depthMeters: 3180,
-    coordinates: [122.45, 21.88],
+    coordinates: [124.2, 19.2],
     status: 'CABLE_SHIP_ON_SITE',
     vesselName: 'CS Responder',
     impactSummary:
-      'Submarine turbidity current triggered by M6.1 Luzon Strait tremor caused micro-bending loss on 2 of 6 fiber pairs; ROV grapnel sweep active.',
+      'Submarine turbidity current triggered by M6.1 Luzon Strait tremor caused micro-bending loss on 2 of 6 fiber pairs on Baler spur; ROV grapnel sweep active.',
   },
   {
     id: 'flt-2026-011',
@@ -49,7 +53,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'Equiano',
     cause: 'SEISMIC_SLUMP',
     depthMeters: 1890,
-    coordinates: [3.15, 5.42],
+    coordinates: [4.11, 3.61],
     status: 'REPAIRED',
     vesselName: 'CS Léon Thévenin',
     impactSummary:
@@ -62,11 +66,11 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'Grace Hopper',
     cause: 'FISHING_TRAWL',
     depthMeters: 132,
-    coordinates: [-5.62, 50.14],
+    coordinates: [-5.97, 50.11],
     status: 'REPAIRED',
     vesselName: 'CS Sovereign',
     impactSummary:
-      'Bottom-trawler otter board displaced double-armored shallow cable off Cornwall; optical switching unit automatically shifted traffic to Bilbao branch.',
+      'Bottom-trawler otter board displaced double-armored shallow cable off Cornwall; Celtic Sea optical BU automatically shifted traffic to Bilbao spur.',
   },
   {
     id: 'flt-2026-009',
@@ -75,7 +79,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'MAREA',
     cause: 'SCHEDULED_MAINTENANCE',
     depthMeters: 96,
-    coordinates: [-75.12, 36.88],
+    coordinates: [-74.59, 36.88],
     status: 'REPAIRED',
     vesselName: 'CS Dependable',
     impactSummary:
@@ -88,7 +92,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'FASTER',
     cause: 'SEISMIC_SLUMP',
     depthMeters: 4820,
-    coordinates: [143.4, 36.52],
+    coordinates: [142.5, 36.1],
     status: 'REPAIRED',
     vesselName: 'CS Cable Innovator',
     impactSummary:
@@ -101,7 +105,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'Amitié',
     cause: 'ANCHOR_DRAG',
     depthMeters: 74,
-    coordinates: [-2.14, 45.32],
+    coordinates: [-3.2, 45.8],
     status: 'REPAIRED',
     vesselName: 'CS Ile de Sein',
     impactSummary:
@@ -114,7 +118,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'Curie',
     cause: 'SHUNT_FAULT',
     depthMeters: 4120,
-    coordinates: [-79.1, -18.4],
+    coordinates: [-78.4, -20.5],
     status: 'REPAIRED',
     vesselName: 'CS Dependable',
     impactSummary:
@@ -127,7 +131,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'EllaLink',
     cause: 'FISHING_TRAWL',
     depthMeters: 210,
-    coordinates: [-9.22, 37.81],
+    coordinates: [-11.18, 35.68],
     status: 'REPAIRED',
     vesselName: 'CS Peter Faber',
     impactSummary:
@@ -140,7 +144,7 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'JUPITER',
     cause: 'SCHEDULED_MAINTENANCE',
     depthMeters: 155,
-    coordinates: [137.42, 34.25],
+    coordinates: [138.6, 33.8],
     status: 'REPAIRED',
     vesselName: 'CS Responder',
     impactSummary:
@@ -153,10 +157,10 @@ export const FAULT_EVENTS: FaultEvent[] = [
     cableName: 'Southern Cross NEXT',
     cause: 'ANCHOR_DRAG',
     depthMeters: 88,
-    coordinates: [174.92, -36.68],
+    coordinates: [175.8, -32.4],
     status: 'REPAIRED',
     vesselName: 'CS Reliance',
     impactSummary:
-      'Coastal freighter anchor abrasion in Hauraki Gulf approach to Takapuna CLS; service maintained via existing Southern Cross diversity ring.',
+      'Coastal freighter anchor abrasion north of Takapuna CLS; service maintained via existing Southern Cross diversity ring.',
   },
 ];

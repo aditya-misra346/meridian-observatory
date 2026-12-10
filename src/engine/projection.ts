@@ -22,7 +22,7 @@ export const INITIAL_TRANSFORM: CameraTransform = {
 };
 
 /**
- * Create a Natural Earth 1 projection rotated to centerLon (0° Atlantic or 180° Pacific)
+ * Create a Natural Earth 1 projection rotated to any continuous centerLon [-180, 180]
  * and fitted tightly to viewport dimensions.
  */
 export function createBaseProjection(
@@ -47,27 +47,30 @@ export function createBaseProjection(
 }
 
 /**
- * Detect whether a geographic path is better framed on a Pacific-centered (180°)
- * or Atlantic-centered (0°) projection so trans-Pacific systems never split across edges.
+ * Compute continuous circular-mean longitude for a set of waypoints so any corridor—
+ * Atlantic, Pacific, or trans-Americas westbound failover—renders without seam splits.
  */
-export function detectPreferredCenterLon(waypoints: [number, number][]): 0 | 180 {
+export function computeOptimalCenterLon(waypoints: [number, number][]): number {
   if (waypoints.length === 0) return 0;
 
-  for (let i = 1; i < waypoints.length; i++) {
-    const prev = waypoints[i - 1];
-    const curr = waypoints[i];
-    if (prev && curr && Math.abs(curr[0] - prev[0]) > 180) {
-      return 180;
-    }
+  let sinSum = 0;
+  let cosSum = 0;
+  for (const pt of waypoints) {
+    const rad = (pt[0] * Math.PI) / 180;
+    sinSum += Math.sin(rad);
+    cosSum += Math.cos(rad);
   }
 
-  let pacificCount = 0;
-  for (const pt of waypoints) {
-    if (pt[0] > 110 || pt[0] < -110) {
-      pacificCount += 1;
-    }
+  if (Math.hypot(sinSum, cosSum) < 1e-4) {
+    return 0;
   }
-  return pacificCount / waypoints.length >= 0.7 ? 180 : 0;
+
+  const meanDeg = (Math.atan2(sinSum, cosSum) * 180) / Math.PI;
+
+  // Snap cleanly to canonical 0° Atlantic or 180° Pacific when close
+  if (Math.abs(meanDeg) <= 45) return 0;
+  if (Math.abs(meanDeg) >= 135) return 180;
+  return Math.round(meanDeg);
 }
 
 /**
@@ -83,8 +86,8 @@ export function clampTransform(
     return { k: 1, tx: 0, ty: 0 };
   }
 
-  const marginX = width * 0.22;
-  const marginY = height * 0.18;
+  const marginX = width * 0.25;
+  const marginY = height * 0.2;
   const minTx = width * (1 - k) - marginX;
   const maxTx = marginX;
   const minTy = height * (1 - k) - marginY;
@@ -201,13 +204,12 @@ export function computeBoundsTransform(
   let minY = Infinity;
   let maxY = -Infinity;
 
-  // Check if route wraps across the *current* projection seam
   let wrapsCurrentSeam = false;
   let prevScreenX: number | null = null;
   for (const pt of waypoints) {
     const projected = projection(pt);
     if (!projected) continue;
-    if (prevScreenX !== null && Math.abs(projected[0] - prevScreenX) > width * 0.48) {
+    if (prevScreenX !== null && Math.abs(projected[0] - prevScreenX) > width * 0.55) {
       wrapsCurrentSeam = true;
     }
     prevScreenX = projected[0];
@@ -227,7 +229,7 @@ export function computeBoundsTransform(
   const availW = visibleW * (1 - paddingFraction * 2);
   const availH = height * (1 - paddingFraction * 2);
 
-  const k = Math.min(4.2, Math.max(1.2, Math.min(availW / spanX, availH / spanY)));
+  const k = Math.min(4.2, Math.max(1.15, Math.min(availW / spanX, availH / spanY)));
   const centerX = (minX + maxX) * 0.5;
   const centerY = (minY + maxY) * 0.5;
 
@@ -270,8 +272,7 @@ export function buildGeodesicChains(
 
 /**
  * Project precomputed geodesic chains into screen-space coordinates.
- * Automatically breaks polylines whenever consecutive points cross the active
- * projection seam (works seamlessly for both Atlantic 0° and Pacific 180° rotations).
+ * Automatically breaks polylines across the active projection seam.
  */
 export function projectChainsToScreen(
   projection: GeoProjection,
@@ -356,6 +357,58 @@ export function interpolateCoordAtDistanceKm(
   }
 
   return waypoints[waypoints.length - 1] ?? null;
+}
+
+/**
+ * Interpolate a geographic [lon, lat] position along a multi-segment route for fraction in [0, 1].
+ * Used by PING TRACE to race fiber and vacuum photons along exact spherical paths.
+ */
+export function interpolateAlongRoute(
+  segments: [number, number][][],
+  fraction: number
+): [number, number] | null {
+  const flat: [number, number][] = [];
+  for (const seg of segments) {
+    for (let i = 0; i < seg.length; i++) {
+      const pt = seg[i];
+      if (!pt) continue;
+      if (flat.length > 0 && i === 0) {
+        const last = flat[flat.length - 1];
+        if (last && haversineKm(last, pt) < 5) continue;
+      }
+      flat.push(pt);
+    }
+  }
+  if (flat.length === 0) return null;
+  if (flat.length === 1) return flat[0] ?? null;
+
+  const clamped = Math.min(1, Math.max(0, fraction));
+  const segLens: number[] = [];
+  let total = 0;
+  for (let i = 0; i < flat.length - 1; i++) {
+    const a = flat[i];
+    const b = flat[i + 1];
+    const d = a && b ? haversineKm(a, b) : 0;
+    segLens.push(d);
+    total += d;
+  }
+  if (total <= 0) return flat[0] ?? null;
+
+  const target = clamped * total;
+  let accum = 0;
+  for (let i = 0; i < segLens.length; i++) {
+    const d = segLens[i] ?? 0;
+    if (accum + d >= target || i === segLens.length - 1) {
+      const a = flat[i];
+      const b = flat[i + 1];
+      if (!a || !b) return a ?? b ?? null;
+      const t = d > 0 ? Math.min(1, Math.max(0, (target - accum) / d)) : 0;
+      return geoInterpolate(a, b)(t);
+    }
+    accum += d;
+  }
+
+  return flat[flat.length - 1] ?? null;
 }
 
 /**
