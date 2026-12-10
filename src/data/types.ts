@@ -2,16 +2,16 @@ export type CableStatus = 'ACTIVE' | 'DEGRADED' | 'FAULT' | 'PLANNED';
 
 export interface BathymetryPoint {
   distanceKm: number;
-  depthMeters: number; // Negative values below sea level, e.g., -5200
-  feature?: string;    // e.g., "Mid-Atlantic Ridge", "Continental Shelf"
+  depthMeters: number;
+  feature?: string;
 }
 
 export interface CableBranch {
   id: string;
   name: string;
-  branchingUnitCoords: [number, number]; // Offshore BU junction [lon, lat]
+  branchingUnitCoords: [number, number];
   landingStationIds: string[];
-  waypoints: [number, number][]; // Starts at branchingUnitCoords
+  waypoints: [number, number][];
 }
 
 export interface SubseaCable {
@@ -24,10 +24,10 @@ export interface SubseaCable {
   fiberPairs: number;
   maxDepthMeters: number;
   owners: string[];
-  supplier: string; // e.g., "SubCom", "Alcatel Submarine Networks", "NEC"
-  landingStationIds: string[]; // Main trunk landing stations
-  waypoints: [number, number][]; // [longitude, latitude] realistic maritime path
-  branches?: CableBranch[]; // True offshore branching unit spurs
+  supplier: string;
+  landingStationIds: string[];
+  waypoints: [number, number][];
+  branches?: CableBranch[];
   bathymetry: BathymetryPoint[];
   notes: string;
 }
@@ -38,7 +38,7 @@ export interface LandingStation {
   city: string;
   country: string;
   countryCode: string;
-  coordinates: [number, number]; // [longitude, latitude]
+  coordinates: [number, number];
   isExchangeHub: boolean;
   connectedCableIds: string[];
 }
@@ -82,6 +82,15 @@ export interface ChokepointSpec {
 }
 
 export type FiberProfileId = 'G654E' | 'G652D' | 'HOLLOW_CORE';
+
+export type MapMode = '2d' | '3d';
+
+export interface PingRunSpec {
+  id: number;
+  startTimeMs: number;
+  totalRttMs: number;
+  animDurationMs: number;
+}
 
 export interface CanvasLayerVisibility {
   graticule: boolean;

@@ -6,9 +6,10 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "npx -y tsx scripts/verify-observatory.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "ship": "npm run typecheck && npm run build && git add -A && (git diff --cached --quiet || (git commit -m \"chore(auto): verified build $(date -u +%Y-%m-%dT%H:%M:%SZ)\" && git push origin main))"
+    "ship": "npm run typecheck && npm run test && npm run build && git add -A && (git diff --cached --quiet || (git commit -m \"chore(auto): verified build $(date -u +%Y-%m-%dT%H:%M:%SZ)\" && git push origin main))"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.2.5",
@@ -26,7 +27,6 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/topojson-client": "^3.1.5",
-    "@vitejs/plugin-react": "^4.3.4",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.8.0",
     "vite": "^6.2.0"

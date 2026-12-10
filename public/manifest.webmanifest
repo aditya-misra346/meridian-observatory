@@ -1,0 +1,18 @@
+{
+  "name": "MERIDIAN — Global Subsea Fiber Observatory",
+  "short_name": "MERIDIAN",
+  "description": "Interactive cartographic platform and technical dossier indexing transoceanic fiber-optic cables, coastal landing stations, optical path latency physics, and live cable-fault telemetry.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090B",
+  "theme_color": "#09090B",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
