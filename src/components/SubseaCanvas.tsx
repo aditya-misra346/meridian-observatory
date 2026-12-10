@@ -3,7 +3,7 @@ import { geoCircle, geoGraticule, geoPath, type GeoPermissibleObjects } from 'd3
 import { feature } from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
 import land110mRaw from 'world-atlas/land-110m.json';
-import { Clock, Crosshair, Layers, Minus, Plus, Ruler, X } from 'lucide-react';
+import { Clock, Crosshair, Download, Layers, Minus, Plus, RotateCw, Ruler, X } from 'lucide-react';
 import {
   SUBSEA_CABLES,
   CABLE_BY_ID,
@@ -21,9 +21,11 @@ import type {
   DossierSelection,
   FaultEvent,
   MapMode,
+  OwnerFilter,
   PingRunSpec,
+  VisualLens,
 } from '../data/types';
-import type { OpticalPathResult } from '../engine/opticalPhysics';
+import { matchesOwnerFilter, type OpticalPathResult } from '../engine/opticalPhysics';
 import { buildNightHemisphereGeo } from '../engine/solar';
 import {
   GLOBE_MAX_ZOOM,
@@ -85,23 +87,33 @@ interface SubseaCanvasProps {
   onSelect: (selection: DossierSelection) => void;
   atlasFilter: AtlasFilter;
   onFilterChange: (filter: AtlasFilter) => void;
+  visualLens: VisualLens;
+  onVisualLensChange: (lens: VisualLens) => void;
+  ownerFilter: OwnerFilter;
+  onOwnerFilterChange: (filter: OwnerFilter) => void;
   timelineYear: number | null;
   timelineOpen: boolean;
   onToggleTimeline: () => void;
   measureActive: boolean;
   onToggleMeasure: () => void;
   simulatedPath: OpticalPathResult | null;
+  diverseBackupPath: OpticalPathResult | null;
+  diverseTertiaryPath: OpticalPathResult | null;
   failoverBaselinePath: OpticalPathResult | null;
   activeChokepointId: ChokepointId | null;
   pingRun: PingRunSpec | null;
   focusedFault: FaultEvent | null;
+  focusedCoord: [number, number] | null;
   onSelectFaultPin: (fault: FaultEvent) => void;
   onClearFaultFocus: () => void;
+  onClearFocusedCoord: () => void;
   cameraRequest: CameraTargetRequest | null;
   centerLon: number;
   manualCenterSeq: number;
   onManualCenterLon: (lon: number) => void;
+  onAutoCenterLon: (lon: number) => void;
   layersToggleSeq: number;
+  exportPngSeq: number;
   scrubDistanceKm: number | null;
   rightInsetPx: number;
   isMobile: boolean;
@@ -214,23 +226,33 @@ export function SubseaCanvas({
   onSelect,
   atlasFilter,
   onFilterChange,
+  visualLens,
+  onVisualLensChange,
+  ownerFilter,
+  onOwnerFilterChange,
   timelineYear,
   timelineOpen,
   onToggleTimeline,
   measureActive,
   onToggleMeasure,
   simulatedPath,
+  diverseBackupPath,
+  diverseTertiaryPath,
   failoverBaselinePath,
   activeChokepointId,
   pingRun,
   focusedFault,
+  focusedCoord,
   onSelectFaultPin,
   onClearFaultFocus,
+  onClearFocusedCoord,
   cameraRequest,
   centerLon,
   manualCenterSeq,
   onManualCenterLon,
+  onAutoCenterLon,
   layersToggleSeq,
+  exportPngSeq,
   scrubDistanceKm,
   rightInsetPx,
   isMobile,
@@ -242,6 +264,10 @@ export function SubseaCanvas({
   const miniMapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const layersPopoverRef = useRef<HTMLDivElement | null>(null);
   const coordsTextRef = useRef<HTMLSpanElement | null>(null);
+  const globeCtrRef = useRef<HTMLSpanElement | null>(null);
+  const prevMapModeRef = useRef<MapMode>(mapMode);
+  const lastExportSeqRef = useRef<number>(exportPngSeq);
+  const [globeSpin, setGlobeSpin] = useState(false);
 
   // 3-Tier Offscreen Canvases
   const geoCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -459,6 +485,24 @@ export function SubseaCanvas({
     return out;
   }, [failoverBaselinePath]);
 
+  const diverseBackupChains = useMemo(() => {
+    if (!diverseBackupPath) return [];
+    const out: [number, number][][] = [];
+    for (const seg of diverseBackupPath.routeWaypoints) {
+      for (const c of buildGeodesicChains(seg, 4)) out.push(c);
+    }
+    return out;
+  }, [diverseBackupPath]);
+
+  const diverseTertiaryChains = useMemo(() => {
+    if (!diverseTertiaryPath) return [];
+    const out: [number, number][][] = [];
+    for (const seg of diverseTertiaryPath.routeWaypoints) {
+      for (const c of buildGeodesicChains(seg, 4)) out.push(c);
+    }
+    return out;
+  }, [diverseTertiaryPath]);
+
   const greatCircleChains = useMemo(() => {
     if (!simulatedPath) return [];
     return [simulatedPath.greatCircleWaypoints];
@@ -547,8 +591,98 @@ export function SubseaCanvas({
       (selection?.type === 'cable' ||
         simulatedPath !== null ||
         focusedFault !== null ||
-        pingRun !== null)
+        focusedCoord !== null ||
+        pingRun !== null ||
+        (mapMode === '3d' && globeSpin))
   );
+
+  // Seamless 2D <-> 3D geographic center continuity on projection switch
+  useEffect(() => {
+    if (prevMapModeRef.current === mapMode) return;
+    const prev = prevMapModeRef.current;
+    prevMapModeRef.current = mapMode;
+    fly2dRef.current = null;
+    fly3dRef.current = null;
+    velocityRef.current = { vx: 0, vy: 0 };
+
+    if (prev === '2d' && mapMode === '3d') {
+      const cx = Math.max(size.width - rightInsetPx, 200) * 0.5;
+      const cy = size.height * 0.5;
+      const centerGeo = screenToGeo(flatProjection, transformRef.current, cx, cy);
+      if (centerGeo) {
+        globeRef.current = {
+          lon: normalizeLon(centerGeo[0]),
+          lat: clampGlobeLat(centerGeo[1]),
+          zoom: clampGlobeZoom(Math.max(1.0, Math.min(2.2, transformRef.current.k * 0.72))),
+        };
+      }
+    } else if (prev === '3d' && mapMode === '2d') {
+      const gLon = Math.round(globeRef.current.lon);
+      setGlobeSpin(false);
+      onAutoCenterLon(Math.abs(gLon) <= 45 ? 0 : Math.abs(gLon) >= 135 ? 180 : gLon);
+    }
+  }, [mapMode, flatProjection, size.width, size.height, rightInsetPx, onAutoCenterLon]);
+
+  // 1-Click HiDPI Cartographic PNG Snapshot Export with Swiss Title Block
+  const exportMapPng = useCallback(() => {
+    const srcCanvas = canvasRef.current;
+    if (!srcCanvas || size.width <= 0 || size.height <= 0) return;
+
+    const footerH = 44;
+    const out = document.createElement('canvas');
+    out.width = srcCanvas.width;
+    out.height = srcCanvas.height + Math.round(footerH * dpr);
+    const octx = out.getContext('2d');
+    if (!octx) return;
+
+    octx.drawImage(srcCanvas, 0, 0);
+
+    octx.save();
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.fillStyle = '#111114';
+    octx.fillRect(0, size.height, size.width, footerH);
+    octx.strokeStyle = '#222228';
+    octx.lineWidth = 1;
+    octx.beginPath();
+    octx.moveTo(0, size.height + 0.5);
+    octx.lineTo(size.width, size.height + 0.5);
+    octx.stroke();
+
+    // Accent square + title
+    octx.fillStyle = '#FF5500';
+    octx.fillRect(14, size.height + 18, 6, 6);
+    octx.font = '600 12px "Geist Variable", "Geist", sans-serif';
+    octx.fillStyle = '#F2F2F5';
+    octx.textBaseline = 'middle';
+    octx.fillText('MERIDIAN // SUBSEA ATLAS', 28, size.height + 21);
+
+    const modeTag = `${mapMode === '3d' ? '3D ORTHOGRAPHIC' : `2D NATURAL EARTH (${centerLon}°)`} · LENS ${visualLens.toUpperCase()} · ${scaleBar.labelKm} · ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+    octx.font = '400 10px "JetBrains Mono Variable", "JetBrains Mono", monospace';
+    octx.fillStyle = '#9494A3';
+    const rightText = 'Made by Aditya Misra';
+    const rightW = octx.measureText(rightText).width;
+    octx.fillText(rightText, size.width - rightW - 14, size.height + 21);
+    if (size.width >= 760) {
+      octx.fillStyle = '#585866';
+      octx.fillText(modeTag, 215, size.height + 21);
+    }
+    octx.restore();
+
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const a = document.createElement('a');
+    a.href = out.toDataURL('image/png');
+    a.download = `meridian-atlas-${stamp}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, [size.width, size.height, dpr, mapMode, centerLon, visualLens, scaleBar.labelKm]);
+
+  useEffect(() => {
+    if (exportPngSeq !== lastExportSeqRef.current) {
+      lastExportSeqRef.current = exportPngSeq;
+      exportMapPng();
+    }
+  }, [exportPngSeq, exportMapPng]);
 
   const renderFrameRef = useRef<(timestamp: number) => void>(() => {});
 
@@ -690,8 +824,24 @@ export function SubseaCanvas({
           velocityRef.current.vy *= 0.9;
           animatingCamera = true;
         } else {
-          velocityRef.current.vx = 0;
-          velocityRef.current.vy = 0;
+          if (velocityRef.current.vx !== 0 || velocityRef.current.vy !== 0) {
+            velocityRef.current.vx = 0;
+            velocityRef.current.vy = 0;
+            syncHudScale();
+          }
+          if (globeSpin && !prefersReducedMotion && !isInteractingRef.current) {
+            globeRef.current = {
+              ...globeRef.current,
+              lon: normalizeLon(globeRef.current.lon + 0.08),
+            };
+            animatingCamera = true;
+          }
+        }
+        if (globeCtrRef.current) {
+          globeCtrRef.current.textContent = formatCoordinates([
+            globeRef.current.lon,
+            globeRef.current.lat,
+          ]);
         }
       } else {
         const fly = fly2dRef.current;
@@ -732,8 +882,11 @@ export function SubseaCanvas({
           velocityRef.current.vy *= 0.9;
           animatingCamera = true;
         } else {
-          velocityRef.current.vx = 0;
-          velocityRef.current.vy = 0;
+          if (velocityRef.current.vx !== 0 || velocityRef.current.vy !== 0) {
+            velocityRef.current.vx = 0;
+            velocityRef.current.vy = 0;
+            syncHudScale();
+          }
         }
       }
 
@@ -817,7 +970,7 @@ export function SubseaCanvas({
           const pathGen = geoPath(activeProj, gctx);
           const invK = is3D ? 1 : 1 / activeTransform.k;
 
-          // Sphere surface + planetary limb
+          // Sphere surface + planetary limb (+ 30° orbital calibration ticks in 3D)
           gctx.beginPath();
           pathGen({ type: 'Sphere' });
           if (is3D) {
@@ -825,11 +978,26 @@ export function SubseaCanvas({
             gctx.fill();
             gctx.strokeStyle = '#262632';
             gctx.lineWidth = 1.25;
+            gctx.stroke();
+
+            const [cx3d, cy3d] = activeProj.translate();
+            const r3d = activeProj.scale();
+            gctx.beginPath();
+            for (let deg = 0; deg < 360; deg += 30) {
+              const rad = (deg * Math.PI) / 180;
+              const inner = r3d + 1;
+              const outer = r3d + (deg % 90 === 0 ? 6 : 3);
+              gctx.moveTo(cx3d + Math.cos(rad) * inner, cy3d + Math.sin(rad) * inner);
+              gctx.lineTo(cx3d + Math.cos(rad) * outer, cy3d + Math.sin(rad) * outer);
+            }
+            gctx.strokeStyle = '#262632';
+            gctx.lineWidth = 1;
+            gctx.stroke();
           } else {
             gctx.strokeStyle = '#18181F';
             gctx.lineWidth = invK;
+            gctx.stroke();
           }
-          gctx.stroke();
 
           // 15° Graticule
           if (layers.graticule) {
@@ -948,9 +1116,13 @@ export function SubseaCanvas({
         geoKey,
         stride,
         atlasFilter,
+        visualLens,
+        ownerFilter,
         timelineYear ?? 'all',
         selectedStationId ?? '',
-        simulatedPath ? `${simulatedPath.originId}:${simulatedPath.destinationId}` : '',
+        simulatedPath
+          ? `${simulatedPath.originId}:${simulatedPath.destinationId}:${simulatedPath.totalDistanceKm}:${simulatedPath.highlightedCableIds.join(',')}`
+          : '',
       ].join('||');
 
       if (geoRebuilt || networkCacheKeyRef.current !== networkKey) {
@@ -997,12 +1169,13 @@ export function SubseaCanvas({
 
             const isFutureInTimeline = timelineYear !== null && cable.rfsYear > timelineYear;
             const isNewInTimeline = timelineYear !== null && cable.rfsYear === timelineYear;
+            const ownerMatches = matchesOwnerFilter(cable, ownerFilter);
 
             drawPolylineChains(nctx, screenChains);
-            if (isFutureInTimeline) {
+            if (isFutureInTimeline || !ownerMatches) {
               nctx.strokeStyle = 'rgba(88, 88, 102, 0.14)';
               nctx.lineWidth = 1;
-              nctx.setLineDash([2, 4]);
+              if (isFutureInTimeline) nctx.setLineDash([2, 4]);
             } else if (isNewInTimeline) {
               nctx.strokeStyle = '#FF5500';
               nctx.lineWidth = 2.0;
@@ -1012,6 +1185,23 @@ export function SubseaCanvas({
             } else if (simulatedCableSet.has(cable.id)) {
               nctx.strokeStyle = 'rgba(255, 85, 0, 0.25)';
               nctx.lineWidth = 1.4;
+            } else if (visualLens === 'capacity') {
+              const cap = cable.designCapacityTbps;
+              nctx.lineWidth = Number(
+                Math.min(3.4, Math.max(1.0, 0.8 + Math.log10(Math.max(cap, 10) / 10) * 1.55)).toFixed(2)
+              );
+              if (cap >= 250) nctx.strokeStyle = '#FF5500';
+              else if (cap >= 150) nctx.strokeStyle = '#B85124';
+              else if (cap >= 60) nctx.strokeStyle = '#684336';
+              else nctx.strokeStyle = '#343444';
+            } else if (visualLens === 'vintage') {
+              nctx.lineWidth = cable.rfsYear >= 2023 ? 1.8 : 1.35;
+              if (cable.rfsYear >= 2023) nctx.strokeStyle = '#FF5500';
+              else if (cable.rfsYear >= 2020) nctx.strokeStyle = '#8A8A9E';
+              else nctx.strokeStyle = '#3F4858';
+            } else if (ownerFilter !== 'ALL') {
+              nctx.strokeStyle = '#C25520';
+              nctx.lineWidth = 1.75;
             } else if (cable.status === 'FAULT') {
               nctx.strokeStyle = 'rgba(239, 68, 68, 0.65)';
               nctx.lineWidth = 1.5;
@@ -1072,6 +1262,9 @@ export function SubseaCanvas({
         }
         const cpPath = geoPath(activeProj, ctx);
         const invK = is3D ? 1 : 1 / activeTransform.k;
+        ctx.beginPath();
+        cpPath({ type: 'Sphere' });
+        ctx.clip();
         ctx.beginPath();
         cpPath(chokepointCircleGeo);
         ctx.fillStyle = 'rgba(239, 68, 68, 0.10)';
@@ -1166,6 +1359,44 @@ export function SubseaCanvas({
           ctx.setLineDash([3, 5]);
           ctx.stroke();
           ctx.setLineDash([]);
+        }
+
+        if (diverseTertiaryChains.length > 0) {
+          const tertScreen = projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            diverseTertiaryChains,
+            size.width,
+            stride,
+            globeCenter
+          );
+          if (tertScreen.length > 0) {
+            drawPolylineChains(ctx, tertScreen);
+            ctx.strokeStyle = 'rgba(148, 148, 163, 0.45)';
+            ctx.lineWidth = 1.25;
+            ctx.setLineDash([2, 4]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
+
+        if (diverseBackupChains.length > 0) {
+          const bkpScreen = projectChainsToScreen(
+            activeProj,
+            activeTransform,
+            diverseBackupChains,
+            size.width,
+            stride,
+            globeCenter
+          );
+          if (bkpScreen.length > 0) {
+            drawPolylineChains(ctx, bkpScreen);
+            ctx.strokeStyle = 'rgba(242, 242, 245, 0.72)';
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([6, 4]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
         }
 
         if (failoverBaselinePath && failoverChains.length > 0) {
@@ -1496,6 +1727,43 @@ export function SubseaCanvas({
         }
       }
 
+      // Focused Coordinate Reticle (Command Palette direct coordinate fly-to)
+      if (focusedCoord && (!globeCenter || isPointVisibleOnGlobe(focusedCoord, globeCenter))) {
+        const cp = projectToScreen(activeProj, activeTransform, focusedCoord);
+        if (cp) {
+          const [cx, cy] = cp;
+          ctx.strokeStyle = '#FF5500';
+          ctx.lineWidth = 1.25;
+          ctx.strokeRect(cx - 7, cy - 7, 14, 14);
+          ctx.beginPath();
+          ctx.moveTo(cx - 14, cy);
+          ctx.lineTo(cx - 7, cy);
+          ctx.moveTo(cx + 7, cy);
+          ctx.lineTo(cx + 14, cy);
+          ctx.moveTo(cx, cy - 14);
+          ctx.lineTo(cx, cy - 7);
+          ctx.moveTo(cx, cy + 7);
+          ctx.lineTo(cx, cy + 14);
+          ctx.stroke();
+          ctx.fillStyle = '#F2F2F5';
+          ctx.fillRect(cx - 2, cy - 2, 4, 4);
+
+          const tag = `WGS84 // ${formatCoordinates(focusedCoord)}`;
+          ctx.font = '500 9.5px "JetBrains Mono Variable", "JetBrains Mono", monospace';
+          const tw = ctx.measureText(tag).width;
+          const bx = Math.min(size.width - rightInsetPx - tw - 18, Math.max(10, cx + 14));
+          const by = Math.max(14, cy - 20);
+          ctx.fillStyle = '#111114';
+          ctx.fillRect(bx, by, tw + 12, 19);
+          ctx.strokeStyle = '#FF5500';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(bx + 0.5, by + 0.5, tw + 11, 18);
+          ctx.fillStyle = '#F2F2F5';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tag, bx + 6, by + 9.5);
+        }
+      }
+
       // Focused Fault Pulsing Reticle (#EF4444)
       if (focusedFault && (!globeCenter || isPointVisibleOnGlobe(focusedFault.coordinates, globeCenter))) {
         const fp = projectToScreen(activeProj, activeTransform, focusedFault.coordinates);
@@ -1574,6 +1842,9 @@ export function SubseaCanvas({
     flatProjection,
     centerLon,
     visibleCables,
+    visualLens,
+    ownerFilter,
+    globeSpin,
     timelineYear,
     selection,
     compareCableId,
@@ -1583,6 +1854,8 @@ export function SubseaCanvas({
     measurement,
     simulatedPath,
     simulatedChains,
+    diverseBackupChains,
+    diverseTertiaryChains,
     failoverBaselinePath,
     failoverChains,
     greatCircleChains,
@@ -1590,6 +1863,7 @@ export function SubseaCanvas({
     activeChokepointId,
     pingRun,
     focusedFault,
+    focusedCoord,
     land50mGeo,
     nightHemisphereGeo,
     terminatorBucket,
@@ -1764,11 +2038,36 @@ export function SubseaCanvas({
   };
 
   const panIfOccludedByDesktopDrawer = (clickX: number, clickY: number) => {
-    if (isMobile || isTablet || mapMode === '3d') return;
+    if (isMobile || isTablet) return;
     const desktopDrawerWidth = 420;
     if (clickX <= size.width - desktopDrawerWidth - 24) return;
-    const geo = screenToGeo(flatProjection, transformRef.current, clickX, clickY);
+    const activeProj = getActiveProjection();
+    const activeTransform = mapMode === '3d' ? INITIAL_TRANSFORM : transformRef.current;
+    const geo = screenToGeo(activeProj, activeTransform, clickX, clickY);
     if (!geo) return;
+
+    if (mapMode === '3d') {
+      const target: GlobeState = {
+        lon: normalizeLon(geo[0]),
+        lat: clampGlobeLat(geo[1]),
+        zoom: Math.max(globeRef.current.zoom, 1.35),
+      };
+      if (prefersReducedMotion) {
+        globeRef.current = target;
+        syncHudScale();
+        requestDraw();
+        return;
+      }
+      fly3dRef.current = {
+        start: { ...globeRef.current },
+        end: target,
+        startTime: performance.now(),
+        durationMs: 300,
+      };
+      requestDraw();
+      return;
+    }
+
     const target = computeFlyToTransform(
       flatProjection,
       geo,
@@ -1806,6 +2105,7 @@ export function SubseaCanvas({
   // Mouse handlers (Zero React re-renders on mousemove!)
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
+    if (globeSpin) setGlobeSpin(false);
     fly2dRef.current = null;
     fly3dRef.current = null;
     velocityRef.current = { vx: 0, vy: 0 };
@@ -2397,6 +2697,8 @@ export function SubseaCanvas({
   const maxActiveZoom = mapMode === '3d' ? GLOBE_MAX_ZOOM : MAX_ZOOM;
   const minActiveZoom = mapMode === '3d' ? GLOBE_MIN_ZOOM : MIN_ZOOM;
   const touchButtonSize = isMobile || isTablet ? 'w-[44px] h-[44px]' : 'w-8 h-8';
+  const visibleCanvasWidth = Math.max(0, size.width - rightInsetPx);
+
   const rightHudShiftStyle = {
     transform: rightInsetPx > 0 ? `translate3d(-${rightInsetPx}px, 0, 0)` : 'translate3d(0, 0, 0)',
     transition: 'transform var(--dur-std) var(--ease-decel)',
@@ -2573,10 +2875,10 @@ export function SubseaCanvas({
           </button>
         </div>
 
-        {/* Collapsible Layers Popover */}
+        {/* Collapsible Layers, Lenses, Ownership & Export Popover */}
         {layersOpen && (
           <div
-            className="w-[252px] p-3 border flex flex-col gap-3"
+            className="w-[268px] max-h-[72dvh] overflow-y-auto meridian-scroll p-3 border flex flex-col gap-3"
             style={{
               backgroundColor: 'var(--bg-surface-1)',
               borderColor: 'var(--border-strong)',
@@ -2584,43 +2886,143 @@ export function SubseaCanvas({
             }}
           >
             {isMobile && (
-              <div className="grid grid-cols-2 gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleMeasure();
-                    setLayersOpen(false);
-                  }}
-                  aria-pressed={measureActive}
-                  className="mono-data text-[10px] py-2 border flex items-center justify-center gap-1.5"
-                  style={{
-                    borderRadius: 'var(--radius-xs)',
-                    borderColor: measureActive ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
-                    backgroundColor: measureActive ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <Ruler size={12} /> MEASURE
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleTimeline();
-                    setLayersOpen(false);
-                  }}
-                  aria-pressed={timelineOpen}
-                  className="mono-data text-[10px] py-2 border flex items-center justify-center gap-1.5"
-                  style={{
-                    borderRadius: 'var(--radius-xs)',
-                    borderColor: timelineOpen ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
-                    backgroundColor: timelineOpen ? 'var(--accent-signal-dim)' : 'var(--bg-surface-2)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <Clock size={12} /> HISTORY
-                </button>
+              <div>
+                <div className="micro-label mb-1">FIELD INSTRUMENTS</div>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleMeasure();
+                      setLayersOpen(false);
+                    }}
+                    aria-pressed={measureActive}
+                    className="mono-data text-[10px] min-h-[44px] border flex items-center justify-center gap-1.5"
+                    style={{
+                      borderRadius: 'var(--radius-xs)',
+                      borderColor: measureActive
+                        ? 'var(--accent-signal-border)'
+                        : 'var(--border-hairline)',
+                      backgroundColor: measureActive
+                        ? 'var(--accent-signal-dim)'
+                        : 'var(--bg-surface-2)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Ruler size={12} /> MEASURE
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleTimeline();
+                      setLayersOpen(false);
+                    }}
+                    aria-pressed={timelineOpen}
+                    className="mono-data text-[10px] min-h-[44px] border flex items-center justify-center gap-1.5"
+                    style={{
+                      borderRadius: 'var(--radius-xs)',
+                      borderColor: timelineOpen
+                        ? 'var(--accent-signal-border)'
+                        : 'var(--border-hairline)',
+                      backgroundColor: timelineOpen
+                        ? 'var(--accent-signal-dim)'
+                        : 'var(--bg-surface-2)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Clock size={12} /> HISTORY
+                  </button>
+                </div>
               </div>
             )}
+
+            {/* Analytical Cartographic Lens */}
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="micro-label">ANALYTICAL LENS</span>
+                <span className="mono-data text-[10px]" style={{ color: 'var(--accent-signal)' }}>
+                  {visualLens.toUpperCase()}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { key: 'status', label: 'STATUS' },
+                    { key: 'capacity', label: 'CAPACITY' },
+                    { key: 'vintage', label: 'VINTAGE' },
+                  ] as const
+                ).map((lens) => {
+                  const active = visualLens === lens.key;
+                  return (
+                    <button
+                      key={lens.key}
+                      type="button"
+                      onClick={() => onVisualLensChange(lens.key)}
+                      aria-pressed={active}
+                      className="mono-data text-[10px] border"
+                      style={{
+                        minHeight: isMobile || isTablet ? '40px' : '28px',
+                        borderRadius: 'var(--radius-xs)',
+                        borderColor: active
+                          ? 'var(--accent-signal-border)'
+                          : 'var(--border-hairline)',
+                        backgroundColor: active
+                          ? 'var(--accent-signal-dim)'
+                          : 'var(--bg-surface-2)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {lens.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Ownership / Hyperscaler Filter */}
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="micro-label">OWNERSHIP FILTER</span>
+                <span className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  {ownerFilter}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { key: 'ALL', label: 'ALL' },
+                    { key: 'GOOGLE', label: 'GOOGLE' },
+                    { key: 'META', label: 'META' },
+                    { key: 'MICROSOFT', label: 'MSFT' },
+                    { key: 'AMAZON', label: 'AWS' },
+                    { key: 'CONSORTIA', label: 'TELCO' },
+                  ] as const
+                ).map((own) => {
+                  const active = ownerFilter === own.key;
+                  return (
+                    <button
+                      key={own.key}
+                      type="button"
+                      onClick={() => onOwnerFilterChange(own.key)}
+                      aria-pressed={active}
+                      className="mono-data text-[10px] border"
+                      style={{
+                        minHeight: isMobile || isTablet ? '36px' : '26px',
+                        borderRadius: 'var(--radius-xs)',
+                        borderColor: active
+                          ? 'var(--accent-signal-border)'
+                          : 'var(--border-hairline)',
+                        backgroundColor: active
+                          ? 'var(--accent-signal-dim)'
+                          : 'var(--bg-surface-2)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {own.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
@@ -2646,6 +3048,7 @@ export function SubseaCanvas({
                       aria-pressed={active}
                       className="mono-data text-[10px] py-1.5 border"
                       style={{
+                        minHeight: isTablet ? '40px' : undefined,
                         borderRadius: 'var(--radius-xs)',
                         borderColor: active
                           ? 'var(--accent-signal-border)'
@@ -2688,7 +3091,7 @@ export function SubseaCanvas({
                     aria-pressed={enabled}
                     className="flex items-center justify-between px-2 py-1.5 border text-left"
                     style={{
-                      minHeight: isMobile || isTablet ? '36px' : '28px',
+                      minHeight: isMobile || isTablet ? '40px' : '28px',
                       borderColor: 'var(--border-hairline)',
                       backgroundColor: enabled ? 'var(--bg-surface-2)' : 'transparent',
                       borderRadius: 'var(--radius-xs)',
@@ -2706,7 +3109,116 @@ export function SubseaCanvas({
                   </button>
                 );
               })}
+
+              {mapMode === '3d' && !prefersReducedMotion && (
+                <button
+                  type="button"
+                  onClick={() => setGlobeSpin((prev) => !prev)}
+                  aria-pressed={globeSpin}
+                  className="flex items-center justify-between px-2 py-1.5 border text-left"
+                  style={{
+                    minHeight: isMobile || isTablet ? '40px' : '28px',
+                    borderColor: globeSpin
+                      ? 'var(--accent-signal-border)'
+                      : 'var(--border-hairline)',
+                    backgroundColor: globeSpin ? 'var(--accent-signal-dim)' : 'transparent',
+                    borderRadius: 'var(--radius-xs)',
+                  }}
+                >
+                  <span className="text-[12px] inline-flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
+                    <RotateCw size={12} /> Sidereal Drift (3D)
+                  </span>
+                  <span
+                    className="mono-data text-[10px]"
+                    style={{ color: globeSpin ? 'var(--accent-signal)' : 'var(--text-muted)' }}
+                  >
+                    {globeSpin ? 'SPIN' : 'LOCK'}
+                  </span>
+                </button>
+              )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                exportMapPng();
+                setLayersOpen(false);
+              }}
+              className="w-full mono-data text-[10px] tracking-wider border flex items-center justify-center gap-1.5 transition-colors hover:border-[var(--accent-signal-border)]"
+              style={{
+                minHeight: isMobile || isTablet ? '44px' : '30px',
+                borderColor: 'var(--border-strong)',
+                backgroundColor: 'var(--bg-surface-2)',
+                color: 'var(--text-primary)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+            >
+              <Download size={12} /> EXPORT ATLAS PNG
+            </button>
+          </div>
+        )}
+
+        {/* Active Lens / Ownership Compact Legend Bar */}
+        {!layersOpen && (visualLens !== 'status' || ownerFilter !== 'ALL') && (
+          <div
+            className="flex items-center gap-2 px-2.5 py-1 border mono-data text-[10px]"
+            style={{
+              backgroundColor: 'var(--bg-surface-1)',
+              borderColor: 'var(--border-hairline)',
+              borderRadius: 'var(--radius-xs)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            {visualLens === 'capacity' && (
+              <>
+                <span className="micro-label">CAPACITY</span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-0.5 bg-[#343444]" /> &lt;60T
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-0.5 bg-[#684336]" /> 60–150T
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-1 bg-[#B85124]" /> 150–250T
+                </span>
+                <span className="inline-flex items-center gap-1" style={{ color: 'var(--accent-signal)' }}>
+                  <span className="w-2.5 h-1 bg-[#FF5500]" /> 250T+
+                </span>
+              </>
+            )}
+            {visualLens === 'vintage' && (
+              <>
+                <span className="micro-label">VINTAGE</span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-0.5 bg-[#3F4858]" /> 2016–19
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2 h-0.5 bg-[#8A8A9E]" /> 2020–22
+                </span>
+                <span className="inline-flex items-center gap-1" style={{ color: 'var(--accent-signal)' }}>
+                  <span className="w-2 h-0.5 bg-[#FF5500]" /> 2023–25
+                </span>
+              </>
+            )}
+            {ownerFilter !== 'ALL' && (
+              <span style={{ color: 'var(--accent-signal)' }}>OWNER: {ownerFilter}</span>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                onVisualLensChange('status');
+                onOwnerFilterChange('ALL');
+              }}
+              className="px-1 border"
+              style={{
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-muted)',
+                borderRadius: 'var(--radius-xs)',
+              }}
+              aria-label="Reset lens and ownership filter"
+            >
+              RESET
+            </button>
           </div>
         )}
 
@@ -2808,6 +3320,40 @@ export function SubseaCanvas({
         )}
       </div>
 
+      {/* Focused Coordinate Banner Pill (Command Palette Fly-To) */}
+      {focusedCoord && !focusedFault && (
+        <div
+          className="absolute top-3 right-3 z-20 flex items-center gap-2 px-2.5 py-1.5 border"
+          style={{
+            ...rightHudShiftStyle,
+            backgroundColor: 'var(--bg-surface-1)',
+            borderColor: 'var(--accent-signal-border)',
+            borderRadius: 'var(--radius-xs)',
+          }}
+        >
+          <span
+            className="inline-block w-1.5 h-1.5 shrink-0"
+            style={{ backgroundColor: 'var(--accent-signal)' }}
+          />
+          <span className="mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
+            {formatCoordinates(focusedCoord)}
+          </span>
+          <button
+            type="button"
+            onClick={onClearFocusedCoord}
+            className="mono-data text-[10px] px-1.5 py-0.5 border"
+            style={{
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-secondary)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+            aria-label="Clear coordinate reticle"
+          >
+            CLEAR
+          </button>
+        </div>
+      )}
+
       {/* Focused Fault Banner Pill */}
       {focusedFault && (
         <div
@@ -2851,15 +3397,23 @@ export function SubseaCanvas({
           borderRadius: 'var(--radius-xs)',
         }}
       >
-        {!isMobile && size.width >= 680 && (
+        {!isMobile && visibleCanvasWidth >= 680 && (
           <>
             <div className="flex items-center gap-1.5">
-              <span className="micro-label">POS</span>
+              <span className="micro-label">{mapMode === '3d' ? 'CTR' : 'POS'}</span>
               <span
                 ref={(node) => {
-                  coordsTextRef.current = node;
+                  if (mapMode === '3d') {
+                    globeCtrRef.current = node;
+                    coordsTextRef.current = null;
+                  } else {
+                    coordsTextRef.current = node;
+                    globeCtrRef.current = null;
+                  }
                   if (node && !node.textContent) {
-                    node.textContent = formatCoordinates(null);
+                    node.textContent = formatCoordinates(
+                      mapMode === '3d' ? [globeRef.current.lon, globeRef.current.lat] : null
+                    );
                   }
                 }}
                 className="mono-data text-[11px]"
@@ -2890,7 +3444,7 @@ export function SubseaCanvas({
             {zoomVal >= 2.0 && land50mGeo ? '50M' : '110M'}
           </span>
         </div>
-        {!isMobile && size.width >= 540 && (
+        {!isMobile && visibleCanvasWidth >= 540 && (
           <>
             <div
               className="w-px h-3"

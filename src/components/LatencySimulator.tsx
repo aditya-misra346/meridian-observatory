@@ -24,6 +24,7 @@ import {
   computeChokepointImpact,
   getNodeDisplayName,
   isBranchingUnitNode,
+  type DiversePathsResult,
   type OpticalPathResult,
 } from '../engine/opticalPhysics';
 import type { Breakpoint } from '../hooks/useViewport';
@@ -46,6 +47,9 @@ interface LatencySimulatorProps {
   onChangeChokepoint: (id: ChokepointId | null) => void;
   onTogglePingTrace: () => void;
   result: OpticalPathResult | null;
+  diversePaths: DiversePathsResult | null;
+  selectedPathIndex: number;
+  onSelectPathIndex: (idx: number) => void;
   failoverBaseline: OpticalPathResult | null;
   onInspectCable: (cableId: string) => void;
   onInspectStation: (stationId: string) => void;
@@ -241,6 +245,9 @@ export function LatencySimulator({
   onChangeChokepoint,
   onTogglePingTrace,
   result,
+  diversePaths,
+  selectedPathIndex,
+  onSelectPathIndex,
   failoverBaseline,
   onInspectCable,
   onInspectStation,
@@ -808,6 +815,135 @@ export function LatencySimulator({
             </div>
           )}
         </div>
+
+        {/* Multi-Path Diversity Scorecard & Clickable Primary / Backup / Tertiary Path Switcher */}
+        {diversePaths && diversePaths.paths.length > 0 && (
+          <div
+            className="p-2.5 border flex flex-col gap-2"
+            style={{
+              backgroundColor: 'var(--bg-canvas)',
+              borderColor: 'var(--border-hairline)',
+              borderRadius: 'var(--radius-xs)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="micro-label">PATH DIVERSITY SCORECARD</span>
+              <span
+                className="mono-data text-[10px] px-1.5 py-0.5 border"
+                style={{
+                  borderRadius: 'var(--radius-xs)',
+                  borderColor:
+                    diversePaths.diversityGrade === 'TIER-1 DISJOINT'
+                      ? 'rgba(16, 185, 129, 0.4)'
+                      : diversePaths.diversityGrade === 'PARTIAL DIVERSITY'
+                        ? 'rgba(234, 179, 8, 0.4)'
+                        : 'rgba(239, 68, 68, 0.45)',
+                  color:
+                    diversePaths.diversityGrade === 'TIER-1 DISJOINT'
+                      ? 'var(--status-active)'
+                      : diversePaths.diversityGrade === 'PARTIAL DIVERSITY'
+                        ? 'var(--status-degraded)'
+                        : 'var(--status-fault)',
+                }}
+              >
+                {diversePaths.diversityGrade}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1" role="tablist" aria-label="Disjoint optical routes">
+              {(['PRIMARY', 'BACKUP', 'TERTIARY'] as const).map((tierLabel, idx) => {
+                const candidate = diversePaths.paths[idx];
+                const active = selectedPathIndex === idx;
+                const primaryMs = diversePaths.paths[0]?.operationalRttMs ?? 0;
+                const delta =
+                  candidate && idx > 0 ? candidate.operationalRttMs - primaryMs : null;
+
+                return (
+                  <button
+                    key={tierLabel}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    disabled={!candidate}
+                    onClick={() => onSelectPathIndex(idx)}
+                    className="px-2 py-1.5 border text-left transition-colors disabled:opacity-35"
+                    style={{
+                      minHeight: isMobile || isTablet ? '44px' : '40px',
+                      borderRadius: 'var(--radius-xs)',
+                      borderColor: active
+                        ? 'var(--accent-signal-border)'
+                        : 'var(--border-hairline)',
+                      backgroundColor: active
+                        ? 'var(--accent-signal-dim)'
+                        : 'var(--bg-surface-1)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span
+                        className="mono-data text-[9px] tracking-wider"
+                        style={{
+                          color: active ? 'var(--accent-signal)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {tierLabel}
+                      </span>
+                      <span
+                        className="inline-block w-2.5 h-0.5"
+                        style={{
+                          backgroundColor:
+                            idx === 0
+                              ? 'var(--accent-signal)'
+                              : idx === 1
+                                ? 'var(--text-primary)'
+                                : 'var(--text-muted)',
+                        }}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <div
+                      className="mono-data text-[11px] mt-0.5"
+                      style={{ color: candidate ? 'var(--text-primary)' : 'var(--text-muted)' }}
+                    >
+                      {candidate ? `${candidate.operationalRttMs.toFixed(1)}ms` : 'N/A'}
+                    </div>
+                    {delta !== null && (
+                      <div className="mono-data text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                        +{delta.toFixed(1)}ms
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {diversePaths.backupPenaltyMs !== null && (
+              <div
+                className="flex items-center justify-between mono-data text-[10px] pt-1 border-t"
+                style={{
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <span>
+                  SHARED SPOFs:{' '}
+                  <strong style={{ color: 'var(--text-secondary)' }}>
+                    {diversePaths.sharedTransitStations.length === 0
+                      ? 'NONE (0)'
+                      : diversePaths.sharedTransitStations
+                          .map((id) => id.toUpperCase())
+                          .join(', ')}
+                  </strong>
+                </span>
+                <span>
+                  FAILOVER:{' '}
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    +{diversePaths.backupPenaltyMs.toFixed(1)} ms
+                  </strong>
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Failover Comparison Delta Banner */}
         {result && failoverBaseline && failoverDeltaKm !== 0 && (
