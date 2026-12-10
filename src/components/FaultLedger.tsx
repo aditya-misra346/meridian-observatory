@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Anchor, ArrowDown, ArrowUp, ArrowUpRight, Search } from 'lucide-react';
+import { Anchor, ArrowDown, ArrowUp, ArrowUpRight, Download, Search } from 'lucide-react';
 import { FAULT_EVENTS } from '../data/faults';
 import type { FaultCause, FaultEvent, FaultStatus } from '../data/types';
 import { formatCoordinates } from '../engine/projection';
@@ -124,6 +124,77 @@ export function FaultLedger({
     return sortAsc ? <ArrowUp size={11} /> : <ArrowDown size={11} />;
   };
 
+  const triggerDownload = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCsv = () => {
+    const headers = [
+      'id',
+      'dateUtc',
+      'cableId',
+      'cableName',
+      'cause',
+      'status',
+      'depthMeters',
+      'longitude',
+      'latitude',
+      'vesselName',
+      'impactSummary',
+    ];
+    const esc = (v: string | number | undefined) =>
+      `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = filteredAndSorted.map((ev) =>
+      [
+        ev.id,
+        ev.dateUtc,
+        ev.cableId,
+        ev.cableName,
+        ev.cause,
+        ev.status,
+        ev.depthMeters,
+        ev.coordinates[0],
+        ev.coordinates[1],
+        ev.vesselName ?? '',
+        ev.impactSummary,
+      ]
+        .map(esc)
+        .join(',')
+    );
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(
+      `meridian-fault-ledger-${stamp}.csv`,
+      [headers.join(','), ...rows].join('\n'),
+      'text/csv;charset=utf-8'
+    );
+  };
+
+  const handleExportJson = () => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(
+      `meridian-fault-ledger-${stamp}.json`,
+      JSON.stringify(
+        {
+          observatory: 'MERIDIAN',
+          exportedAtUtc: new Date().toISOString(),
+          count: filteredAndSorted.length,
+          events: filteredAndSorted,
+        },
+        null,
+        2
+      ),
+      'application/json;charset=utf-8'
+    );
+  };
+
   return (
     <section
       aria-label="Subsea Cable Fault & Outage Ledger"
@@ -148,7 +219,7 @@ export function FaultLedger({
             <div
               className="flex items-center gap-2 px-2.5 border"
               style={{
-                height: isMobile || isTablet ? '38px' : '32px',
+                height: isTablet ? '44px' : isMobile ? '40px' : '32px',
                 minWidth: isMobile ? '100%' : '200px',
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-hairline)',
@@ -199,7 +270,7 @@ export function FaultLedger({
                     aria-pressed={active}
                     className="mono-data text-[11px] px-2.5 tracking-wider transition-colors"
                     style={{
-                      minHeight: isMobile || isTablet ? '36px' : '26px',
+                      minHeight: isTablet ? '44px' : isMobile ? '36px' : '26px',
                       borderRadius: 'var(--radius-xs)',
                       backgroundColor: active ? 'var(--accent-signal-dim)' : 'transparent',
                       border: active
@@ -212,6 +283,41 @@ export function FaultLedger({
                   </button>
                 );
               })}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                aria-label="Export filtered fault ledger as CSV"
+                className="mono-data text-[10px] px-2.5 border inline-flex items-center gap-1.5 transition-colors hover:border-[var(--border-strong)]"
+                style={{
+                  minHeight: isTablet ? '44px' : isMobile ? '36px' : '32px',
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                <Download size={12} />
+                CSV
+              </button>
+              <button
+                type="button"
+                onClick={handleExportJson}
+                aria-label="Export filtered fault ledger as JSON"
+                className="mono-data text-[10px] px-2.5 border inline-flex items-center gap-1.5 transition-colors hover:border-[var(--border-strong)]"
+                style={{
+                  minHeight: isTablet ? '44px' : isMobile ? '36px' : '32px',
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                <Download size={12} />
+                JSON
+              </button>
             </div>
           </div>
         </div>
@@ -355,6 +461,7 @@ export function FaultLedger({
               aria-pressed={causeFilter === 'ALL'}
               className="mono-data text-[10px] px-2 py-1 border"
               style={{
+                minHeight: isTablet ? '44px' : undefined,
                 borderRadius: 'var(--radius-xs)',
                 borderColor:
                   causeFilter === 'ALL' ? 'var(--accent-signal-border)' : 'var(--border-hairline)',
@@ -378,6 +485,7 @@ export function FaultLedger({
                   aria-pressed={active}
                   className="mono-data text-[10px] px-2 py-1 border inline-flex items-center gap-1.5"
                   style={{
+                    minHeight: isTablet ? '44px' : undefined,
                     borderRadius: 'var(--radius-xs)',
                     borderColor: active ? 'var(--border-strong)' : 'var(--border-hairline)',
                     backgroundColor: active ? 'var(--bg-surface-2)' : 'var(--bg-canvas)',

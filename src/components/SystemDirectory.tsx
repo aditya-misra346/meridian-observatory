@@ -1,12 +1,15 @@
 import { useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, X } from 'lucide-react';
 import { SUBSEA_CABLES } from '../data/cables';
-import type { CableStatus } from '../data/types';
+import type { CableStatus, OwnerFilter } from '../data/types';
+import { matchesOwnerFilter } from '../engine/opticalPhysics';
 import type { Breakpoint } from '../hooks/useViewport';
 
 interface SystemDirectoryProps {
   isOpen: boolean;
   selectedCableId: string | null;
+  ownerFilter: OwnerFilter;
+  onOwnerFilterChange: (filter: OwnerFilter) => void;
   onHoverCable: (cableId: string | null) => void;
   onSelectCable: (cableId: string) => void;
   onClose: () => void;
@@ -23,10 +26,22 @@ const STATUS_DOT: Record<CableStatus, string> = {
 };
 
 const MAX_CAPACITY_TBPS = Math.max(...SUBSEA_CABLES.map((c) => c.designCapacityTbps));
+const TOTAL_GLOBAL_TBPS = SUBSEA_CABLES.reduce((sum, c) => sum + c.designCapacityTbps, 0);
+
+const OWNER_OPTIONS: Array<{ key: OwnerFilter; label: string }> = [
+  { key: 'ALL', label: 'ALL' },
+  { key: 'GOOGLE', label: 'GOOGLE' },
+  { key: 'META', label: 'META' },
+  { key: 'MICROSOFT', label: 'MSFT' },
+  { key: 'AMAZON', label: 'AWS' },
+  { key: 'CONSORTIA', label: 'TELCO' },
+];
 
 export function SystemDirectory({
   isOpen,
   selectedCableId,
+  ownerFilter,
+  onOwnerFilterChange,
   onHoverCable,
   onSelectCable,
   onClose,
@@ -39,7 +54,7 @@ export function SystemDirectory({
   const isTablet = breakpoint === 'tablet';
 
   const sortedCables = useMemo(() => {
-    return [...SUBSEA_CABLES].sort((a, b) => {
+    return SUBSEA_CABLES.filter((c) => matchesOwnerFilter(c, ownerFilter)).sort((a, b) => {
       let cmp = 0;
       if (sortKey === 'status') {
         cmp = a.status.localeCompare(b.status);
@@ -48,7 +63,13 @@ export function SystemDirectory({
       }
       return sortAsc ? cmp : -cmp;
     });
-  }, [sortKey, sortAsc]);
+  }, [ownerFilter, sortKey, sortAsc]);
+
+  const filteredTbps = useMemo(
+    () => sortedCables.reduce((sum, c) => sum + c.designCapacityTbps, 0),
+    [sortedCables]
+  );
+  const filteredSharePct = Math.round((filteredTbps / Math.max(TOTAL_GLOBAL_TBPS, 1)) * 100);
 
   if (!isOpen) return null;
 
@@ -98,6 +119,47 @@ export function SystemDirectory({
         >
           <X size={14} />
         </button>
+      </div>
+
+      {/* Ownership / Hyperscaler Filter Strip */}
+      <div
+        className="shrink-0 px-3 py-2 border-b flex flex-col gap-1.5"
+        style={{
+          backgroundColor: 'var(--bg-surface-1)',
+          borderColor: 'var(--border-hairline)',
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="micro-label">OWNERSHIP</span>
+          <span className="mono-data text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+            {sortedCables.length} SYS · {filteredTbps.toLocaleString()} Tbps ({filteredSharePct}%)
+          </span>
+        </div>
+        <div className="grid grid-cols-6 gap-1">
+          {OWNER_OPTIONS.map((opt) => {
+            const active = ownerFilter === opt.key;
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => onOwnerFilterChange(opt.key)}
+                aria-pressed={active}
+                className="mono-data text-[9px] py-1 border text-center"
+                style={{
+                  minHeight: isTablet ? '36px' : '24px',
+                  borderRadius: 'var(--radius-xs)',
+                  borderColor: active
+                    ? 'var(--accent-signal-border)'
+                    : 'var(--border-hairline)',
+                  backgroundColor: active ? 'var(--accent-signal-dim)' : 'var(--bg-canvas)',
+                  color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Sort Bar */}

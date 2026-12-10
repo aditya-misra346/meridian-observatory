@@ -13,7 +13,11 @@ import { CABLE_BY_ID, getCableAllStationIds } from '../data/cables';
 import { FAULT_EVENTS } from '../data/faults';
 import { STATION_BY_ID } from '../data/stations';
 import type { CableStatus, DossierSelection, FaultEvent } from '../data/types';
-import { calculateFiberRttMs, computeCableLinkBudget } from '../engine/opticalPhysics';
+import {
+  calculateFiberRttMs,
+  computeCableLinkBudget,
+  computeCableRiskProfile,
+} from '../engine/opticalPhysics';
 import { formatCoordinates } from '../engine/projection';
 import { useBottomSheet, type SheetDetent } from '../hooks/useBottomSheet';
 import type { Breakpoint } from '../hooks/useViewport';
@@ -100,6 +104,11 @@ export function DossierDrawer({
   const linkBudget = useMemo(() => {
     if (!cable) return null;
     return computeCableLinkBudget(cable);
+  }, [cable]);
+
+  const riskProfile = useMemo(() => {
+    if (!cable) return null;
+    return computeCableRiskProfile(cable);
   }, [cable]);
 
   const handleCopyDeepLink = () => {
@@ -300,6 +309,89 @@ export function DossierDrawer({
                   </div>
                 </div>
               </section>
+
+              {/* Submarine Vulnerability & Depth-Zone Risk Exposure Profile */}
+              {riskProfile && (
+                <section
+                  className="border p-2.5 flex flex-col gap-2"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-hairline)',
+                    borderRadius: 'var(--radius-xs)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="micro-label">RISK & EXPOSURE PROFILE</span>
+                    <span
+                      className="mono-data text-[10px] px-1.5 py-0.5 border"
+                      style={{
+                        borderRadius: 'var(--radius-xs)',
+                        borderColor:
+                          riskProfile.riskLevel === 'ELEVATED'
+                            ? 'rgba(239, 68, 68, 0.45)'
+                            : riskProfile.riskLevel === 'MODERATE'
+                              ? 'rgba(234, 179, 8, 0.4)'
+                              : 'rgba(16, 185, 129, 0.35)',
+                        color:
+                          riskProfile.riskLevel === 'ELEVATED'
+                            ? 'var(--status-fault)'
+                            : riskProfile.riskLevel === 'MODERATE'
+                              ? 'var(--status-degraded)'
+                              : 'var(--status-active)',
+                      }}
+                    >
+                      {riskProfile.riskLevel} · {riskProfile.historicalFaultCount} LOGGED
+                    </span>
+                  </div>
+                  <div
+                    className="w-full h-1.5 flex overflow-hidden border"
+                    style={{
+                      backgroundColor: 'var(--bg-surface-1)',
+                      borderColor: 'var(--border-hairline)',
+                    }}
+                    aria-hidden="true"
+                  >
+                    <div
+                      style={{
+                        width: `${riskProfile.shallowShelfPct}%`,
+                        backgroundColor: 'var(--status-fault)',
+                      }}
+                    />
+                    <div
+                      style={{
+                        width: `${riskProfile.slopePct}%`,
+                        backgroundColor: 'var(--accent-signal)',
+                      }}
+                    />
+                    <div
+                      style={{
+                        width: `${riskProfile.abyssalPct}%`,
+                        backgroundColor: '#3A3A4A',
+                      }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 mono-data text-[10px]">
+                    <div>
+                      <span style={{ color: 'var(--text-muted)' }}>SHELF &lt;200m</span>
+                      <div style={{ color: 'var(--status-fault)' }}>
+                        {riskProfile.shallowShelfPct}%
+                      </div>
+                    </div>
+                    <div>
+                      <span style={{ color: 'var(--text-muted)' }}>SLOPE</span>
+                      <div style={{ color: 'var(--accent-signal)' }}>
+                        {riskProfile.slopePct}%
+                      </div>
+                    </div>
+                    <div>
+                      <span style={{ color: 'var(--text-muted)' }}>ABYSSAL &gt;3km</span>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        {riskProfile.abyssalPct}%
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              )}
 
               {/* Interactive Keyboard + Touch-Scrubbable Bathymetry Profile with Map Sync */}
               <BathymetryChart
