@@ -49,7 +49,7 @@ export function SideRail({
     return (
       <nav
         aria-label="Primary mobile navigation"
-        className="w-full shrink-0 border-t grid grid-cols-3"
+        className="relative z-40 w-full shrink-0 border-t grid grid-cols-3"
         style={{
           backgroundColor: 'var(--bg-surface-1)',
           borderColor: 'var(--border-hairline)',

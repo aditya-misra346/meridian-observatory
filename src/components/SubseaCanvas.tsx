@@ -1132,17 +1132,32 @@ export function SubseaCanvas({
 
       {/* Bottom-Left Coordinates & Scale Telemetry HUD */}
       <div
-        className="absolute bottom-3 left-3 flex flex-wrap items-center gap-3 px-2.5 py-1.5 border pointer-events-none"
+        className="absolute bottom-3 left-3 flex items-center gap-2.5 px-2.5 py-1.5 border pointer-events-none"
         style={{
           backgroundColor: 'var(--bg-surface-1)',
           borderColor: 'var(--border-hairline)',
           borderRadius: 'var(--radius-xs)',
         }}
       >
+        {!isMobile && (
+          <>
+            <div className="flex items-center gap-1.5">
+              <span className="micro-label">POS</span>
+              <span className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                {formatCoordinates(cursorCoords)}
+              </span>
+            </div>
+            <div
+              className="w-px h-3"
+              style={{ backgroundColor: 'var(--border-hairline)' }}
+              aria-hidden="true"
+            />
+          </>
+        )}
         <div className="flex items-center gap-1.5">
-          <span className="micro-label">POS</span>
-          <span className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-            {formatCoordinates(cursorCoords)}
+          <span className="micro-label">MAG</span>
+          <span className="mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
+            {zoomReadout.toFixed(1)}x
           </span>
         </div>
         <div
@@ -1151,26 +1166,11 @@ export function SubseaCanvas({
           aria-hidden="true"
         />
         <div className="flex items-center gap-1.5">
-          <span className="micro-label">MAG</span>
-          <span className="mono-data text-[11px]" style={{ color: 'var(--text-primary)' }}>
-            {zoomReadout.toFixed(1)}x
+          <span className="micro-label">LOD</span>
+          <span className="mono-data text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            {zoomReadout >= 2.0 && land50mGeo ? '50M' : '110M'}
           </span>
         </div>
-        {!isMobile && (
-          <>
-            <div
-              className="w-px h-3"
-              style={{ backgroundColor: 'var(--border-hairline)' }}
-              aria-hidden="true"
-            />
-            <div className="flex items-center gap-1.5">
-              <span className="micro-label">LOD</span>
-              <span className="mono-data text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {zoomReadout >= 2.0 && land50mGeo ? '50M' : '110M'}
-              </span>
-            </div>
-          </>
-        )}
       </div>
 
       {/* Bottom-Right Zoom & Reset Controls */}

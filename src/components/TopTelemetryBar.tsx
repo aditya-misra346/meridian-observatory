@@ -212,7 +212,7 @@ export function TopTelemetryBar({
         <button
           type="button"
           onClick={onOpenCommand}
-          className="flex items-center justify-between gap-2.5 px-2.5 border transition-colors"
+          className={`flex items-center ${isMobile ? 'justify-center' : 'justify-between gap-2.5 px-2.5'} border transition-colors`}
           style={{
             height: isDesktop ? '28px' : '36px',
             minWidth: isMobile ? '44px' : isTablet ? '148px' : '212px',

@@ -52,7 +52,7 @@ export function DossierDrawer({
 
   const sheet = useBottomSheet({
     isOpen: isMobile && isOpen,
-    viewportHeight,
+    viewportHeight: Math.max(viewportHeight - 56, 360),
     initialDetent: 'split',
     onDismiss: onClose,
   });
@@ -534,10 +534,11 @@ export function DossierDrawer({
     return (
       <aside
         aria-label="Technical Dossier Bottom Sheet"
-        className={`sheet-surface fixed left-0 right-0 bottom-0 z-40 border-t flex flex-col ${
+        className={`sheet-surface fixed left-0 right-0 z-30 border-t flex flex-col ${
           sheet.isDragging ? 'dragging' : ''
         }`}
         style={{
+          bottom: 'calc(56px + env(safe-area-inset-bottom))',
           height: `${sheet.sheetHeightPx}px`,
           transform: `translate3d(0, ${sheet.translateY}px, 0)`,
           backgroundColor: 'var(--bg-surface-1)',
@@ -565,7 +566,10 @@ export function DossierDrawer({
           />
           <div className="w-full flex items-center justify-between">
             <span className="micro-label">ENGINEERING DOSSIER</span>
-            <div className="flex items-center gap-1">
+            <div
+              className="flex items-center gap-1"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
               {detents.map((d) => (
                 <button
                   key={d.key}
@@ -574,7 +578,8 @@ export function DossierDrawer({
                     e.stopPropagation();
                     sheet.setDetent(d.key);
                   }}
-                  className="mono-data text-[10px] px-2 py-0.5 border"
+                  aria-pressed={sheet.detent === d.key}
+                  className="mono-data text-[10px] px-2.5 min-h-[28px] border"
                   style={{
                     borderRadius: 'var(--radius-xs)',
                     borderColor:
@@ -595,10 +600,7 @@ export function DossierDrawer({
         </div>
 
         {/* Scrollable Sheet Content */}
-        <div
-          className="flex-1 overflow-y-auto meridian-scroll"
-          style={{ paddingBottom: 'calc(64px + env(safe-area-inset-bottom))' }}
-        >
+        <div className="flex-1 overflow-y-auto meridian-scroll pb-4">
           {content}
         </div>
       </aside>

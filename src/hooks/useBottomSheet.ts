@@ -66,6 +66,10 @@ export function useBottomSheet({
   const translateY = Math.max(0, baseTranslateY + dragOffsetY);
 
   const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select')) {
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     startYRef.current = e.clientY;
     lastYRef.current = e.clientY;
