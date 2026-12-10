@@ -68,6 +68,7 @@ export interface FaultEvent {
 export type ChokepointId =
   | 'bab-el-mandeb'
   | 'suez-corridor'
+  | 'malacca-strait'
   | 'luzon-strait'
   | 'celtic-approaches';
 
@@ -101,7 +102,17 @@ export interface CanvasLayerVisibility {
   crosshair: boolean;
 }
 
-export type AppView = 'atlas' | 'simulator' | 'ledger';
+export type VisualLens = 'status' | 'capacity' | 'vintage';
+
+export type OwnerFilter =
+  | 'ALL'
+  | 'GOOGLE'
+  | 'META'
+  | 'MICROSOFT'
+  | 'AMAZON'
+  | 'CONSORTIA';
+
+export type AppView = 'atlas' | 'simulator' | 'matrix' | 'ledger';
 
 export type AtlasFilter = 'ALL' | 'ACTIVE' | 'FAULT_DEGRADED';
 

@@ -24,6 +24,16 @@ export const SUBSEA_CHOKEPOINTS: ChokepointSpec[] = [
       'High-density terrestrial bridge linking Mediterranean and Red Sea landing stations across Egypt.',
   },
   {
+    id: 'malacca-strait',
+    name: 'Strait of Malacca',
+    shortName: 'MALACCA STRAIT',
+    region: 'Indian Ocean / South China Sea',
+    coordinates: [100.6, 3.2],
+    radiusKm: 240,
+    description:
+      'Ultra-shallow (<65m) shipping bottleneck funneling primary Euro-India to Singapore subsea trunks.',
+  },
+  {
     id: 'luzon-strait',
     name: 'Luzon Strait',
     shortName: 'LUZON STRAIT',
