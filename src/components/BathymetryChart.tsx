@@ -7,6 +7,10 @@ interface BathymetryChartProps {
   totalLengthKm: number;
   maxDepthMeters: number;
   onScrubDistanceKm?: (distanceKm: number | null) => void;
+  comparePoints?: BathymetryPoint[];
+  compareLengthKm?: number;
+  compareMaxDepthMeters?: number;
+  compareLabel?: string;
 }
 
 const VIEW_W = 380;
@@ -24,11 +28,35 @@ function getDepthZoneLabel(depthMeters: number): string {
   return 'HADAL (>6,000m)';
 }
 
+function interpolateDepthAtKm(points: BathymetryPoint[], km: number): number {
+  if (points.length === 0) return 0;
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (!first || !last) return 0;
+  if (km <= first.distanceKm) return first.depthMeters;
+  if (km >= last.distanceKm) return last.depthMeters;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const p = points[i];
+    const next = points[i + 1];
+    if (p && next && km >= p.distanceKm && km <= next.distanceKm) {
+      const span = Math.max(next.distanceKm - p.distanceKm, 1);
+      const t = (km - p.distanceKm) / span;
+      return Math.round(p.depthMeters + (next.depthMeters - p.depthMeters) * t);
+    }
+  }
+  return last.depthMeters;
+}
+
 export function BathymetryChart({
   points,
   totalLengthKm,
   maxDepthMeters,
   onScrubDistanceKm,
+  comparePoints,
+  compareLengthKm,
+  compareMaxDepthMeters,
+  compareLabel,
 }: BathymetryChartProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [scrubKm, setScrubKm] = useState<number | null>(null);
@@ -37,8 +65,13 @@ export function BathymetryChart({
   const chart = useMemo(() => {
     const plotW = VIEW_W - PAD_LEFT - PAD_RIGHT;
     const plotH = VIEW_H - PAD_TOP - PAD_BOTTOM;
-    const maxScaleDepth = Math.max(6000, Math.ceil(maxDepthMeters / 1000) * 1000);
-    const maxDist = Math.max(totalLengthKm, points[points.length - 1]?.distanceKm ?? 1);
+    const deepestCombined = Math.max(maxDepthMeters, compareMaxDepthMeters ?? 0);
+    const maxScaleDepth = Math.max(6000, Math.ceil(deepestCombined / 1000) * 1000);
+    const maxDist = Math.max(
+      totalLengthKm,
+      points[points.length - 1]?.distanceKm ?? 1,
+      compareLengthKm ?? 0
+    );
 
     const xOf = (distKm: number) => PAD_LEFT + (distKm / maxDist) * plotW;
     const yOf = (depthMeters: number) =>
@@ -54,18 +87,26 @@ export function BathymetryChart({
       .map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x},${c.y}`)
       .join(' ');
 
+    const comparePath =
+      comparePoints && comparePoints.length >= 2
+        ? comparePoints
+            .map(
+              (p, idx) =>
+                `${idx === 0 ? 'M' : 'L'}${Number(xOf(p.distanceKm).toFixed(1))},${Number(
+                  yOf(p.depthMeters).toFixed(1)
+                )}`
+            )
+            .join(' ')
+        : '';
+
     const first = coords[0];
     const last = coords[coords.length - 1];
     const bottomY = PAD_TOP + plotH;
     const areaPath =
-      first && last
-        ? `${linePath} L${last.x},${bottomY} L${first.x},${bottomY} Z`
-        : '';
+      first && last ? `${linePath} L${last.x},${bottomY} L${first.x},${bottomY} Z` : '';
 
     const depthTicks: number[] = [];
-    for (let d = 0; d <= maxScaleDepth; d += 2000) {
-      depthTicks.push(d);
-    }
+    for (let d = 0; d <= maxScaleDepth; d += 2000) depthTicks.push(d);
 
     let deepestFeature: (typeof coords)[number] | null = null;
     for (const c of coords) {
@@ -80,6 +121,7 @@ export function BathymetryChart({
     return {
       coords,
       linePath,
+      comparePath,
       areaPath,
       depthTicks,
       maxScaleDepth,
@@ -91,15 +133,19 @@ export function BathymetryChart({
       yOf,
       deepestFeature,
     };
-  }, [points, totalLengthKm, maxDepthMeters]);
+  }, [points, totalLengthKm, maxDepthMeters, comparePoints, compareLengthKm, compareMaxDepthMeters]);
 
-  // Continuously interpolate depth & nearest named feature at any scrubbed distance
   const inspected = useMemo(() => {
     if (scrubKm === null) {
       if (!chart.deepestFeature) return null;
+      const cmpDepth =
+        comparePoints && comparePoints.length > 0 && chart.deepestFeature.distanceKm <= (compareLengthKm ?? 0)
+          ? interpolateDepthAtKm(comparePoints, chart.deepestFeature.distanceKm)
+          : null;
       return {
         distanceKm: chart.deepestFeature.distanceKm,
         depthMeters: chart.deepestFeature.depthMeters,
+        compareDepthMeters: cmpDepth,
         x: chart.deepestFeature.x,
         y: chart.deepestFeature.y,
         feature: chart.deepestFeature.feature ?? 'Abyssal Basin Floor',
@@ -107,13 +153,15 @@ export function BathymetryChart({
     }
 
     const clamped = Math.min(chart.maxDist, Math.max(0, scrubKm));
-    let depthMeters = points[0]?.depthMeters ?? 0;
+    const depthMeters = interpolateDepthAtKm(points, Math.min(clamped, totalLengthKm));
+    const compareDepthMeters =
+      comparePoints && comparePoints.length > 0 && clamped <= (compareLengthKm ?? 0)
+        ? interpolateDepthAtKm(comparePoints, clamped)
+        : null;
+
     let nearestFeature: string | undefined;
     let nearestDist = Infinity;
-
-    for (let i = 0; i < points.length; i++) {
-      const p = points[i];
-      if (!p) continue;
+    for (const p of points) {
       if (p.feature) {
         const d = Math.abs(p.distanceKm - clamped);
         if (d < nearestDist && d <= chart.maxDist * 0.14) {
@@ -121,22 +169,25 @@ export function BathymetryChart({
           nearestFeature = p.feature;
         }
       }
-      const next = points[i + 1];
-      if (next && clamped >= p.distanceKm && clamped <= next.distanceKm) {
-        const span = Math.max(next.distanceKm - p.distanceKm, 1);
-        const t = (clamped - p.distanceKm) / span;
-        depthMeters = Math.round(p.depthMeters + (next.depthMeters - p.depthMeters) * t);
-      }
     }
 
     return {
       distanceKm: Math.round(clamped),
       depthMeters,
+      compareDepthMeters,
       x: Number(chart.xOf(clamped).toFixed(1)),
       y: Number(chart.yOf(depthMeters).toFixed(1)),
       feature: nearestFeature ?? getDepthZoneLabel(depthMeters),
     };
-  }, [scrubKm, chart, points]);
+  }, [scrubKm, chart, points, totalLengthKm, comparePoints, compareLengthKm]);
+
+  const setScrubValue = useCallback(
+    (km: number | null) => {
+      setScrubKm(km);
+      onScrubDistanceKm?.(km);
+    },
+    [onScrubDistanceKm]
+  );
 
   const updateScrubFromClientX = useCallback(
     (clientX: number) => {
@@ -147,18 +198,15 @@ export function BathymetryChart({
 
       const svgX = ((clientX - rect.left) / rect.width) * VIEW_W;
       const frac = Math.min(1, Math.max(0, (svgX - PAD_LEFT) / chart.plotW));
-      const km = Math.round(frac * chart.maxDist);
-      setScrubKm(km);
-      onScrubDistanceKm?.(km);
+      setScrubValue(Math.round(frac * chart.maxDist));
     },
-    [chart.plotW, chart.maxDist, onScrubDistanceKm]
+    [chart.plotW, chart.maxDist, setScrubValue]
   );
 
   const clearScrub = useCallback(() => {
     scrubbingRef.current = false;
-    setScrubKm(null);
-    onScrubDistanceKm?.(null);
-  }, [onScrubDistanceKm]);
+    setScrubValue(null);
+  }, [setScrubValue]);
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -179,6 +227,28 @@ export function BathymetryChart({
     scrubbingRef.current = false;
   };
 
+  const handleKeyDown = (e: React.KeyboardEvent<SVGSVGElement>) => {
+    const step = Math.max(25, Math.round(chart.maxDist * (e.shiftKey ? 0.01 : 0.05)));
+    const current = scrubKm ?? inspected?.distanceKm ?? 0;
+
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      setScrubValue(Math.min(chart.maxDist, current + step));
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      setScrubValue(Math.max(0, current - step));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setScrubValue(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setScrubValue(chart.maxDist);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      clearScrub();
+    }
+  };
+
   const bathyalY = Number(chart.yOf(-200).toFixed(1));
   const abyssalY = Number(chart.yOf(-3000).toFixed(1));
   const hadalY = Number(chart.yOf(-6000).toFixed(1));
@@ -192,15 +262,22 @@ export function BathymetryChart({
         borderRadius: 'var(--radius-xs)',
       }}
     >
-      {/* Header & Live Scrub Readout */}
       <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="micro-label">SEABED BATHYMETRY · SCRUB TO LOCATE</span>
+        <span className="micro-label">
+          {compareLabel ? 'DUAL BATHYMETRY OVERLAY' : 'SEABED BATHYMETRY · SCRUB / ←→'}
+        </span>
         {inspected && (
           <span className="mono-data text-[11px]" style={{ color: 'var(--text-secondary)' }}>
             {inspected.distanceKm.toLocaleString()} km ·{' '}
             <span style={{ color: 'var(--accent-signal)' }}>
               {inspected.depthMeters.toLocaleString()} m
             </span>
+            {inspected.compareDepthMeters !== null && (
+              <span style={{ color: 'var(--text-primary)' }}>
+                {' '}
+                / {inspected.compareDepthMeters.toLocaleString()} m
+              </span>
+            )}
           </span>
         )}
       </div>
@@ -210,15 +287,24 @@ export function BathymetryChart({
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
         className="w-full h-auto block cursor-crosshair select-none"
         style={{ touchAction: 'pan-y' }}
-        role="img"
-        aria-label={`Interactive seabed depth profile across ${totalLengthKm} kilometers, maximum depth ${maxDepthMeters} meters`}
+        tabIndex={0}
+        role="slider"
+        aria-label="Scrub distance along seabed bathymetry profile"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(chart.maxDist)}
+        aria-valuenow={inspected?.distanceKm ?? 0}
+        aria-valuetext={
+          inspected
+            ? `${inspected.distanceKm.toLocaleString()} kilometers, depth ${inspected.depthMeters.toLocaleString()} meters, ${inspected.feature}`
+            : undefined
+        }
+        onKeyDown={handleKeyDown}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={clearScrub}
         onMouseLeave={clearScrub}
       >
-        {/* Subtle Oceanographic Depth-Zone Reference Bands */}
         <rect
           x={PAD_LEFT}
           y={bathyalY}
@@ -243,7 +329,6 @@ export function BathymetryChart({
           />
         )}
 
-        {/* Depth Zone Micro-Labels */}
         <text
           x={VIEW_W - PAD_RIGHT - 3}
           y={abyssalY - 4}
@@ -265,7 +350,6 @@ export function BathymetryChart({
           ABYSSAL
         </text>
 
-        {/* Depth Gridlines */}
         {chart.depthTicks.map((depth) => {
           const y = Number(chart.yOf(-depth).toFixed(1));
           return (
@@ -293,10 +377,21 @@ export function BathymetryChart({
           );
         })}
 
-        {/* Seafloor Mass Fill */}
         {chart.areaPath && <path d={chart.areaPath} fill="#18181C" />}
 
-        {/* Subsea Cable Optical Path Trace */}
+        {/* Optional Secondary Comparison Cable Profile (Dashed #9494A3) */}
+        {chart.comparePath && (
+          <path
+            d={chart.comparePath}
+            fill="none"
+            stroke="#9494A3"
+            strokeWidth="1.4"
+            strokeDasharray="4 3"
+            strokeLinejoin="round"
+          />
+        )}
+
+        {/* Primary Cable Profile (#FF5500) */}
         {chart.linePath && (
           <path
             d={chart.linePath}
@@ -307,7 +402,6 @@ export function BathymetryChart({
           />
         )}
 
-        {/* Active Inspection Crosshair */}
         {inspected && (
           <g>
             <line
@@ -329,7 +423,6 @@ export function BathymetryChart({
           </g>
         )}
 
-        {/* X-Axis Distance Ticks */}
         <text
           x={PAD_LEFT}
           y={VIEW_H - 6}
@@ -362,7 +455,6 @@ export function BathymetryChart({
         </text>
       </svg>
 
-      {/* Geomorphic Feature & Zone Caption */}
       <div
         className="mt-1.5 pt-1.5 border-t flex items-center justify-between gap-2"
         style={{ borderColor: 'var(--border-hairline)' }}

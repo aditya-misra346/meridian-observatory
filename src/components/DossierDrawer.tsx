@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
   Check,
   Crosshair,
+  GitCompare,
   Link2,
   MapPin,
   X,
@@ -12,7 +13,7 @@ import { CABLE_BY_ID, getCableAllStationIds } from '../data/cables';
 import { FAULT_EVENTS } from '../data/faults';
 import { STATION_BY_ID } from '../data/stations';
 import type { CableStatus, DossierSelection, FaultEvent } from '../data/types';
-import { calculateFiberRttMs } from '../engine/opticalPhysics';
+import { calculateFiberRttMs, computeCableLinkBudget } from '../engine/opticalPhysics';
 import { formatCoordinates } from '../engine/projection';
 import { useBottomSheet, type SheetDetent } from '../hooks/useBottomSheet';
 import type { Breakpoint } from '../hooks/useViewport';
@@ -26,6 +27,7 @@ interface DossierDrawerProps {
   onFocusStation: (stationId: string) => void;
   onLocateFault: (fault: FaultEvent) => void;
   onSimulateFromStation: (stationId: string) => void;
+  onCompareCable: (cableId: string) => void;
   onScrubDistanceKm: (distanceKm: number | null) => void;
   breakpoint: Breakpoint;
   viewportHeight: number;
@@ -46,6 +48,7 @@ export function DossierDrawer({
   onFocusStation,
   onLocateFault,
   onSimulateFromStation,
+  onCompareCable,
   onScrubDistanceKm,
   breakpoint,
   viewportHeight,
@@ -55,6 +58,7 @@ export function DossierDrawer({
   const isTablet = breakpoint === 'tablet';
 
   const [copiedLink, setCopiedLink] = useState(false);
+  const desktopAsideRef = useRef<HTMLElement | null>(null);
 
   const sheet = useBottomSheet({
     isOpen: isMobile && isOpen,
@@ -63,7 +67,17 @@ export function DossierDrawer({
     onDismiss: onClose,
   });
 
-  // Clear scrub indicator when switching or closing dossier
+  // Enforce HTML `inert` attribute when desktop drawer is closed (WCAG 4.1.2 focus discipline)
+  useEffect(() => {
+    const el = desktopAsideRef.current;
+    if (!el) return;
+    if (isOpen) {
+      el.removeAttribute('inert');
+    } else {
+      el.setAttribute('inert', '');
+    }
+  }, [isOpen, breakpoint]);
+
   useEffect(() => {
     onScrubDistanceKm(null);
     setCopiedLink(false);
@@ -83,6 +97,11 @@ export function DossierDrawer({
     return getCableAllStationIds(cable);
   }, [cable]);
 
+  const linkBudget = useMemo(() => {
+    if (!cable) return null;
+    return computeCableLinkBudget(cable);
+  }, [cable]);
+
   const handleCopyDeepLink = () => {
     if (typeof window === 'undefined') return;
     void navigator.clipboard?.writeText(window.location.href).then(() => {
@@ -91,15 +110,14 @@ export function DossierDrawer({
     });
   };
 
-  // Desktop zero-reflow drawer stays mounted off-screen via translate3d when closed
   const controlBtnSize = isMobile || isTablet ? '44px' : '30px';
 
   const content = (cable || station) && (
     <div className="dossier-container flex flex-col gap-4 p-4">
-      {cable && (
+      {cable && linkBudget && (
         <>
           {/* Cable Header */}
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2 mb-1.5">
                 <span
@@ -125,6 +143,23 @@ export function DossierDrawer({
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => onCompareCable(cable.id)}
+                aria-label={`Compare ${cable.name} with another cable (Shortcut C)`}
+                title="Compare with another cable (C)"
+                className="flex items-center justify-center border transition-colors hover:border-[var(--accent-signal-border)]"
+                style={{
+                  width: controlBtnSize,
+                  height: controlBtnSize,
+                  borderColor: 'var(--border-hairline)',
+                  backgroundColor: 'var(--bg-surface-2)',
+                  color: 'var(--accent-signal)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                <GitCompare size={14} strokeWidth={1.75} />
+              </button>
               <button
                 type="button"
                 onClick={handleCopyDeepLink}
@@ -185,7 +220,7 @@ export function DossierDrawer({
                 {cable.designCapacityTbps} <span className="text-[11px] text-[var(--text-secondary)]">Tbps</span>
               </div>
               <div className="mono-data text-[10px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                {(cable.designCapacityTbps / cable.fiberPairs).toFixed(1)} Tbps/FP
+                {linkBudget.perPairTbps} Tbps/FP
               </div>
             </div>
             <div className="p-2.5" style={{ backgroundColor: 'var(--bg-surface-1)' }}>
@@ -194,7 +229,7 @@ export function DossierDrawer({
                 {cable.lengthKm.toLocaleString()} <span className="text-[11px] text-[var(--text-secondary)]">km</span>
               </div>
               <div className="mono-data text-[10px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                ~{Math.floor(cable.lengthKm / 75)} REPEATERS
+                ~{linkBudget.estimatedRepeaters} EDFA
               </div>
             </div>
             <div className="p-2.5" style={{ backgroundColor: 'var(--bg-surface-1)' }}>
@@ -203,7 +238,7 @@ export function DossierDrawer({
                 {cable.fiberPairs} <span className="text-[11px] text-[var(--text-secondary)]">FP</span>
               </div>
               <div className="mono-data text-[10px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                {cable.branches ? `${cable.branches.length} BU SPUR${cable.branches.length > 1 ? 'S' : ''}` : 'POINT-TO-POINT'}
+                {cable.branches ? `${cable.branches.length} BU SPUR${cable.branches.length > 1 ? 'S' : ''}` : 'DIRECT'}
               </div>
             </div>
             <div className="p-2.5" style={{ backgroundColor: 'var(--bg-surface-1)' }}>
@@ -229,7 +264,44 @@ export function DossierDrawer({
 
           {(!isMobile || sheet.detent !== 'peek') && (
             <>
-              {/* Interactive Touch-Scrubbable Bathymetry Profile with Map Sync */}
+              {/* Optical Link Budget & "Data Physically in Flight" Telemetry */}
+              <section
+                className="border p-2.5 flex flex-col gap-2"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-hairline)',
+                  borderRadius: 'var(--radius-xs)',
+                }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="micro-label">OPTICAL LINK BUDGET</span>
+                  <span className="mono-data text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    G.654.E · 0.148 dB/km
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-1 border-t" style={{ borderColor: 'var(--border-hairline)' }}>
+                  <div>
+                    <div className="micro-label">DATA IN FLIGHT</div>
+                    <div className="mono-data text-[13px] font-medium mt-0.5" style={{ color: 'var(--accent-signal)' }}>
+                      {linkBudget.dataInFlightTb.toFixed(2)} TB
+                    </div>
+                  </div>
+                  <div>
+                    <div className="micro-label">PASSIVE LOSS</div>
+                    <div className="mono-data text-[13px] mt-0.5" style={{ color: 'var(--text-primary)' }}>
+                      {linkBudget.passiveGlassLossDb.toLocaleString()} dB
+                    </div>
+                  </div>
+                  <div>
+                    <div className="micro-label">EST. PFE DC</div>
+                    <div className="mono-data text-[13px] mt-0.5" style={{ color: 'var(--text-primary)' }}>
+                      ±{linkBudget.estimatedPfeKv} kV
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* Interactive Keyboard + Touch-Scrubbable Bathymetry Profile with Map Sync */}
               <BathymetryChart
                 points={cable.bathymetry}
                 totalLengthKm={cable.lengthKm}
@@ -271,7 +343,7 @@ export function DossierDrawer({
                 </div>
               </section>
 
-              {/* Landing Stations (Main Trunk + Offshore Branch Spurs) */}
+              {/* Landing Stations */}
               <section>
                 <div className="micro-label mb-2">
                   LANDING STATIONS ({allStationIds.length})
@@ -397,7 +469,6 @@ export function DossierDrawer({
 
       {station && (
         <>
-          {/* Station Header */}
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2 mb-1.5">
@@ -589,7 +660,7 @@ export function DossierDrawer({
     </div>
   );
 
-  // Mobile (< 768px): Hardware-accelerated 3-detent bottom sheet above bottom dock
+  // Mobile (< 768px): 3-detent sheet with native scroll-to-drag handoff above bottom dock
   if (isMobile) {
     if (!isOpen || !content) return null;
     const detents: Array<{ key: SheetDetent; label: string }> = [
@@ -614,7 +685,6 @@ export function DossierDrawer({
           borderTopRightRadius: 'var(--radius-sm)',
         }}
       >
-        {/* Drag Handle Bar */}
         <div
           onPointerDown={sheet.handlePointerDown}
           onPointerMove={sheet.handlePointerMove}
@@ -666,14 +736,20 @@ export function DossierDrawer({
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto meridian-scroll pb-4">
+        <div
+          className="flex-1 overflow-y-auto meridian-scroll pb-4"
+          onTouchStart={sheet.handleBodyTouchStart}
+          onTouchMove={sheet.handleBodyTouchMove}
+          onTouchEnd={sheet.handleBodyTouchEnd}
+          onTouchCancel={sheet.handleBodyTouchEnd}
+        >
           {content}
         </div>
       </aside>
     );
   }
 
-  // Tablet (768px - 1279px): 380px docked right overlay with backdrop dismiss
+  // Tablet (768px - 1279px)
   if (isTablet) {
     if (!isOpen || !content) return null;
     return (
@@ -698,9 +774,10 @@ export function DossierDrawer({
     );
   }
 
-  // Desktop (>= 1280px): Zero-reflow overlaid 420px right drawer sliding smoothly via GPU translate3d
+  // Desktop (>= 1280px): Zero-reflow overlaid 420px drawer with HTML `inert` when closed
   return (
     <aside
+      ref={desktopAsideRef}
       aria-label="Technical Dossier Drawer"
       aria-hidden={!isOpen}
       className="drawer-slide absolute top-0 right-0 bottom-0 z-30 w-[420px] border-l overflow-y-auto meridian-scroll"
