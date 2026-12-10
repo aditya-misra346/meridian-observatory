@@ -55,11 +55,19 @@ export function useBottomSheet({
     }
   }, [isOpen, initialDetent]);
 
-  const sheetHeightPx = Math.round(viewportHeight * DETENT_HEIGHT_RATIO.expanded);
+  // Reserve mobile top bar (48px) and mobile bottom dock + attribution rail (78px)
+  const usableHeight = Math.max(240, viewportHeight - 48 - 78);
+  const sheetHeightPx = Math.min(
+    Math.round(viewportHeight * DETENT_HEIGHT_RATIO.expanded),
+    usableHeight
+  );
 
   const detentToTranslateY = useCallback(
     (d: SheetDetent): number => {
-      const visiblePx = Math.round(viewportHeight * DETENT_HEIGHT_RATIO[d]);
+      const visiblePx = Math.min(
+        Math.round(viewportHeight * DETENT_HEIGHT_RATIO[d]),
+        sheetHeightPx
+      );
       return Math.max(0, sheetHeightPx - visiblePx);
     },
     [viewportHeight, sheetHeightPx]

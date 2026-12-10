@@ -48,47 +48,79 @@ export function SideRail({
     return null;
   }
 
-  // Mobile: Thumb-zone fixed bottom navigation dock
+  // Mobile: Thumb-zone fixed bottom navigation dock + integrated 22px attribution rail
   if (breakpoint === 'mobile') {
     return (
-      <nav
-        aria-label="Primary mobile navigation"
-        className="relative z-40 w-full shrink-0 border-t grid grid-cols-3"
+      <div
+        className="relative z-40 w-full shrink-0 border-t flex flex-col"
         style={{
           backgroundColor: 'var(--bg-surface-1)',
           borderColor: 'var(--border-hairline)',
           paddingBottom: 'env(safe-area-inset-bottom)',
-          minHeight: 'calc(56px + env(safe-area-inset-bottom))',
         }}
       >
-        {NAV_ITEMS.map(({ id, shortLabel, Icon }) => {
-          const active = activeView === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              onClick={() => onViewChange(id)}
-              aria-current={active ? 'page' : undefined}
-              className="relative flex flex-col items-center justify-center gap-1 min-h-[56px]"
-              style={{
-                color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-              }}
-            >
-              {active && (
-                <span
-                  className="absolute top-0 left-4 right-4 h-[2px]"
-                  style={{ backgroundColor: 'var(--accent-signal)' }}
-                  aria-hidden="true"
-                />
-              )}
-              <Icon size={18} strokeWidth={1.75} />
-              <span className="mono-data text-[10px] tracking-wider uppercase">
-                {shortLabel}
-              </span>
-            </button>
-          );
-        })}
-      </nav>
+        <nav
+          aria-label="Primary mobile navigation"
+          className="w-full grid grid-cols-3"
+        >
+          {NAV_ITEMS.map(({ id, shortLabel, Icon }) => {
+            const active = activeView === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onViewChange(id)}
+                aria-current={active ? 'page' : undefined}
+                className="relative flex flex-col items-center justify-center gap-1 min-h-[56px]"
+                style={{
+                  color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                {active && (
+                  <span
+                    className="absolute top-0 left-4 right-4 h-[2px]"
+                    style={{ backgroundColor: 'var(--accent-signal)' }}
+                    aria-hidden="true"
+                  />
+                )}
+                <Icon size={18} strokeWidth={1.75} />
+                <span className="mono-data text-[10px] tracking-wider uppercase">
+                  {shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div
+          role="contentinfo"
+          aria-label="Attribution"
+          className="w-full border-t flex items-center justify-center gap-1.5 whitespace-nowrap"
+          style={{
+            height: 'var(--footer-mobile-strip)',
+            borderColor: 'var(--border-hairline)',
+            backgroundColor: 'var(--bg-surface-1)',
+          }}
+        >
+          <span
+            className="inline-block w-1 h-1 shrink-0"
+            style={{ backgroundColor: 'var(--accent-signal)' }}
+            aria-hidden="true"
+          />
+          <span
+            className="text-[10px] tracking-[0.01em]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Made by
+          </span>
+          <span
+            className="text-[10px] font-medium tracking-[-0.01em]"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            Aditya Misra
+          </span>
+        </div>
+      </div>
     );
   }
 

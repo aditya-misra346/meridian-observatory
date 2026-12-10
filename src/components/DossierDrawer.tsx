@@ -676,7 +676,7 @@ export function DossierDrawer({
           sheet.isDragging ? 'dragging' : ''
         }`}
         style={{
-          bottom: 'calc(56px + env(safe-area-inset-bottom))',
+          bottom: 'calc(var(--dock-mobile-total) + env(safe-area-inset-bottom))',
           height: `${sheet.sheetHeightPx}px`,
           transform: `translate3d(0, ${sheet.translateY}px, 0)`,
           backgroundColor: 'var(--bg-surface-1)',
@@ -755,14 +755,14 @@ export function DossierDrawer({
     return (
       <>
         <div
-          className="fixed inset-0 z-30"
+          className="fixed top-[52px] left-0 right-0 bottom-[26px] z-30"
           style={{ backgroundColor: 'rgba(9, 9, 11, 0.45)' }}
           onClick={onClose}
           aria-hidden="true"
         />
         <aside
           aria-label="Technical Dossier Overlay"
-          className="drawer-slide fixed top-[52px] right-0 bottom-0 z-40 w-[380px] border-l overflow-y-auto meridian-scroll"
+          className="drawer-slide fixed top-[52px] right-0 bottom-[26px] z-40 w-[380px] border-l overflow-y-auto meridian-scroll"
           style={{
             backgroundColor: 'var(--bg-surface-1)',
             borderColor: 'var(--border-hairline)',

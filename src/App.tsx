@@ -22,6 +22,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { DossierDrawer } from './components/DossierDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FaultLedger } from './components/FaultLedger';
+import { FooterBar } from './components/FooterBar';
 import { LatencySimulator } from './components/LatencySimulator';
 import { SideRail } from './components/SideRail';
 import { SubseaCanvas, type CameraTargetRequest } from './components/SubseaCanvas';
@@ -896,7 +897,7 @@ export function App() {
         </main>
       </div>
 
-      {viewport.isMobile && (
+      {viewport.isMobile ? (
         <SideRail
           activeView={activeView}
           onViewChange={(view) => {
@@ -911,6 +912,8 @@ export function App() {
           onOpenShortcuts={() => setShortcutsOpen(true)}
           breakpoint={viewport.breakpoint}
         />
+      ) : (
+        <FooterBar breakpoint={viewport.breakpoint} />
       )}
 
       <CommandPalette

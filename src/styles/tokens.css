@@ -59,6 +59,10 @@
   --drawer-desktop: 420px;
   --drawer-tablet: 380px;
   --dock-mobile: 56px;
+  --footer-desktop: 24px;
+  --footer-tablet: 26px;
+  --footer-mobile-strip: 22px;
+  --dock-mobile-total: 78px; /* 56px thumb-zone nav + 22px attribution rail */
 
   /* Motion Physics */
   --ease-decel: cubic-bezier(0.16, 1, 0.3, 1);
